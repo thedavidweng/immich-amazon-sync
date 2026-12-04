@@ -1,7 +1,12 @@
 [tools]
 go = "1.27.4"
 golangci-lint = "2.15.0"
-jactionlint = "2.6.0"
+hk = "2.11.0"
+"aqua:jdx/jactionlint" = "2.6.0"
+zizmor = "1.31.1"
+
+[hooks]
+postinstall = "hk install --mise"
 
 [tasks.fmt]
 run = "gofmt -w ."
@@ -19,3 +24,32 @@ run = "sh scripts/check.sh"
 [tasks.smoke]
 description = "Build and exercise both Linux container platforms without cloud access"
 run = "sh scripts/smoke.sh"
+
+[tasks.lint-workflows]
+run = """
+jactionlint --profile default .github/workflows/*.yml
+zizmor --no-online-audits .github/workflows
+"""
+
+[tasks.conventions]
+run = '''
+for f in CLAUDE.md GEMINI.md .cursorrules .windsurfrules .clinerules CONTEXT.md; do
+  if [ -e "$f" ]; then echo "forbidden agent or legacy file: $f (use AGENTS.md / GLOSSARY.md)"; exit 1; fi
+done
+files=$(find cmd internal -name '*.go' ! -name '*_test.go' 2>/dev/null || true)
+if [ -n "$files" ]; then
+  total=$(cat $files | grep -cv '^[[:space:]]*$' || true)
+  comments=$(cat $files | grep -E '^[[:space:]]*//' | grep -cvE '^[[:space:]]*//(go:|nolint)' || true)
+  if [ "$total" -gt 0 ] && [ "$comments" -gt $((total * 8 / 100)) ]; then
+    echo "comment budget exceeded: $comments comment lines > 8% of $total code lines"; exit 1
+  fi
+fi
+if git grep -nE '(/Users|/home)/[a-zA-Z0-9._-]+/' -- . >/dev/null 2>&1; then
+  echo "machine-specific user path detected"
+  git grep -nE '(/Users|/home)/[a-zA-Z0-9._-]+/' -- .
+  exit 1
+fi
+'''
+
+[tasks.gate]
+run = ["mise run check", "mise run lint-workflows ::: conventions"]

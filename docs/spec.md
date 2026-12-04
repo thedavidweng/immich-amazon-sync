@@ -243,7 +243,7 @@
 ### 给没有上下文的 Coding Agent 的执行指令
 
 1. **先检查现状，不重复造轮子**：拉取并阅读 `rainforest`、`amazon-photos`、`immich-gphotos`、`immich-amazon-sync` 的当前主分支与相关 ADR/Glossary；如接口、API 或版本有变化，以实测和更新的权威来源为准，并记录偏差。新仓库在本文完成时**尚未存在**，不要把代码直接提交进 Rainforest。
-2. **遵循现有项目语言和工程约束**：新仓库的根级 `AGENTS.md` 只记录简明必要规则；`CONTEXT.md`、`GLOSSARY.md`、`docs/adr/` 说明领域和取舍；CLI 用 Cobra；质检与文档按同系列 Go 项目实践，避免无益抽象。
+2. **遵循现有项目语言和工程约束**：新仓库的根级 `AGENTS.md` 只记录简明必要规则；`GLOSSARY.md`、`docs/adr/` 说明领域和取舍；CLI 用 Cobra；质检与文档按同系列 Go 项目实践，避免无益抽象。
 3. **先搭建最低安全闭环**：Fake Immich/Amazon + SQLite + 单次同步命令 + 可恢复状态，再添加真实 Immich API Adapter、现有 SDK Adapter、Docker 构建和配置。优先证明掉电不重复上传、同名不同内容不会跳过、源端失联不传播删除。
 4. **P0 可以独立交付**：仅相册 ID allowlist、周期扫描、原件暂存/上传/MD5 校验、SQLite、错误恢复、诊断、Docker，默认只写 Amazon 根目录或用户明确选择且已验证的目的位置；暂不承诺真正的相册镜像。第一版不应因为未实现 Workflow、Web Dashboard 或多账户而阻塞上线。
 5. **P1 完成服务愿景的同步体验**：在 P0 基础上加 Immich Workflow/Webhook（能力可用才注册）、定期 Reconciler、低优先级 Backfill、Amazon 相册映射、多相册共享节点的正确成员关系和明确的全库模式。相册关联失败时不重复上传媒体。

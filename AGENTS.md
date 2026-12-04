@@ -1,25 +1,9 @@
-# Agent instructions
+# immich-amazon-sync
 
-Don't fight errors! Whenever you encounter the same error twice, research the web and find 3-5 possible ways to fix it. Then choose the most efficient solution and implement it.
+Headless, one-way backup service: `Immich (read only) -> durable SQLite queue -> aphotos SDK -> Amazon Photos`. Never imports Rainforest internals or shares its data; media deletion is not implemented. Implementation baseline: [docs/spec.md](docs/spec.md).
 
-遵循奥卡姆剃刀和第一性原理，不写兜底代码，不写防御型代码，不留过时的和死代码，不用在我主动要求以外的情况下写 fallback 代码来掩盖问题
-
-@/Users/david/.codex/RTK.md
-
-## Agent skills
-
-### Issue tracker
-
-Track specs and tickets in GitHub Issues for
-`thedavidweng/immich-amazon-sync`.
-See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Use the five canonical triage labels.
-See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context: root `GLOSSARY.md` and `docs/adr/`.
-See `docs/agents/domain.md`.
+- Run `mise run gate` before every push (`hk.pkl` enforces this on `pre-push`).
+- Keep this single root `AGENTS.md`; never add `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.windsurfrules`, or `.clinerules`.
+- Standards baseline: `thedavidweng/home` (`docs/standards.md`).
+- Local adapters: [domain](docs/agents/domain.md) · [issue tracker](docs/agents/issue-tracker.md) · [triage labels](docs/agents/triage-labels.md) · [glossary](GLOSSARY.md).
+- Skills (reference only; install project-level via `npx skills add <pkg> -a codex`): `mattpocock/skills` (engineering/review), `emilkowalski/skills` (design/UI/motion), `thedavidweng/skills` (maintenance).
