@@ -102,10 +102,6 @@ func (e *Engine) incrementalPage(ctx context.Context) (result error) {
 		if a.ID == "" || a.Name == "" || a.Size < -1 {
 			return errors.New(bridge.Protocol)
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO incremental_seen(account_id,asset_id) VALUES(?,?)",
-			e.opts.AccountID, a.ID); err != nil {
-			return errors.New(bridge.Protocol)
-		}
 		metadata, err := json.Marshal(a)
 		if err != nil {
 			return errors.New(bridge.Protocol)
