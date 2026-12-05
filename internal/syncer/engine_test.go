@@ -787,8 +787,32 @@ func TestRemovedPendingScopeAssetIsNotUploaded(t *testing.T) {
 	}
 }
 
+func TestScanToleratesAssetRepeatedAcrossShiftingPages(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	two := photo("two")
+	two.SHA1 = "fCEUM/AgcVl3Qeb/Wo6jR4mrv0M="
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{
+		"":  {Assets: []bridge.Asset{photo("one")}, Next: "x"},
+		"x": {Assets: []bridge.Asset{photo("one"), two}},
+	}, data: map[string]string{"one": "hello", "two": "world"}}
+	d := &targetFake{identity: "target"}
+	opts := options()
+	opts.AlbumIDs, opts.Library = nil, true
+	e := engine(t, store, s, d, opts)
+	if err := e.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.nodes) != 2 || status(t, e).Confirmed != 2 {
+		t.Fatalf("shifted page scan did not confirm each asset once: nodes=%+v status=%+v", d.nodes, status(t, e))
+	}
+}
+
 func TestIncompleteOrLoopingScanNeverAdvancesLastSuccess(t *testing.T) {
-	for _, problem := range []string{"self loop", "page cycle", "duplicate assets", "empty middle page", "empty final page", "missing album assets", "malformed asset", "missing album", "source unavailable"} {
+	for _, problem := range []string{"self loop", "page cycle", "empty middle page", "empty final page", "missing album assets", "malformed asset", "missing album", "source unavailable"} {
 		t.Run(problem, func(t *testing.T) {
 			store, err := syncer.Open(t.TempDir())
 			if err != nil {
@@ -811,9 +835,6 @@ func TestIncompleteOrLoopingScanNeverAdvancesLastSuccess(t *testing.T) {
 				s.pages = map[string]bridge.Page{"": {Assets: []bridge.Asset{photo("one")}, Next: "x"},
 					"x": {Assets: []bridge.Asset{photo("two")}, Next: "y"},
 					"y": {Assets: []bridge.Asset{photo("three")}, Next: "x"}}
-			case "duplicate assets":
-				s.pages = map[string]bridge.Page{"": {Assets: []bridge.Asset{photo("one")}, Next: "x"},
-					"x": {Assets: []bridge.Asset{photo("one")}}}
 			case "empty middle page":
 				s.pages = map[string]bridge.Page{"": {Next: "x"}}
 			case "empty final page":

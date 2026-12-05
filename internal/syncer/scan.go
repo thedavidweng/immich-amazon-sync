@@ -199,8 +199,7 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 			return false, err
 		}
 		if seen != 0 {
-			_ = tx.Rollback()
-			return false, e.scanError(ctx, r, errors.New(bridge.Protocol))
+			continue
 		}
 		metadata, err := json.Marshal(a)
 		if err != nil {
