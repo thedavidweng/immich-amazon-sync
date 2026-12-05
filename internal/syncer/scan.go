@@ -191,16 +191,6 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 			_ = tx.Rollback()
 			return false, e.scanError(ctx, r, errors.New(bridge.Protocol))
 		}
-		var seen int
-		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM scope_assets
-			WHERE account_id=? AND scope=? AND asset_id=? AND generation=?`,
-			e.opts.AccountID, r.scope, a.ID, r.generation).Scan(&seen)
-		if err != nil {
-			return false, err
-		}
-		if seen != 0 {
-			continue
-		}
 		metadata, err := json.Marshal(a)
 		if err != nil {
 			return false, err

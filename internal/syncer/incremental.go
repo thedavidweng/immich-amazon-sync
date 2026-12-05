@@ -102,18 +102,6 @@ func (e *Engine) incrementalPage(ctx context.Context) (result error) {
 		if a.ID == "" || a.Name == "" || a.Size < -1 {
 			return errors.New(bridge.Protocol)
 		}
-		seen, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO incremental_seen(account_id,asset_id) VALUES(?,?)",
-			e.opts.AccountID, a.ID)
-		if err != nil {
-			return errors.New("storage_unavailable")
-		}
-		inserted, err := seen.RowsAffected()
-		if err != nil {
-			return errors.New("storage_unavailable")
-		}
-		if inserted == 0 {
-			continue
-		}
 		metadata, err := json.Marshal(a)
 		if err != nil {
 			return errors.New(bridge.Protocol)

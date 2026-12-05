@@ -787,6 +787,28 @@ func TestRemovedPendingScopeAssetIsNotUploaded(t *testing.T) {
 	}
 }
 
+func TestShiftedPageRestoreWithdrawsPendingDeletion(t *testing.T) {
+	e, s, d, done := deletionEngine(t, true)
+	defer done()
+	if err := e.Once(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assets := photos(11)
+	trashed := assets[0]
+	trashed.ExcludedReason = "trashed"
+	first := append([]bridge.Asset{trashed}, assets[1:10]...)
+	s.pages = map[string]bridge.Page{
+		"":  {Assets: first, Next: "x"},
+		"x": {Assets: []bridge.Asset{assets[0], assets[10]}},
+	}
+	if err := e.Once(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.trashed) != 0 || status(t, e).DeletePending != 0 {
+		t.Fatalf("restored shifted asset stayed pending deletion: trash=%v status=%+v", d.trashed, status(t, e))
+	}
+}
+
 func TestScanToleratesAssetRepeatedAcrossShiftingPages(t *testing.T) {
 	store, err := syncer.Open(t.TempDir())
 	if err != nil {
