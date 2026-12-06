@@ -71,6 +71,36 @@ func TestDurableEventValidatesAlbumScopeWithoutCompletingBackfill(t *testing.T) 
 	}
 }
 
+func TestIncrementalToleratesAssetRepeatedAcrossShiftingPages(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	opts := options()
+	opts.Library, opts.AlbumIDs = true, nil
+	terminal := photo("terminal")
+	terminal.ExcludedReason = "hidden"
+	s := &sourceFake{identity: "source", data: map[string]string{"new": "hello"}}
+	s.page = func(_ context.Context, scope bridge.Scope, cursor string) (bridge.Page, error) {
+		if scope.UpdatedAfter.IsZero() {
+			return bridge.Page{}, nil
+		}
+		if cursor == "" {
+			return bridge.Page{Assets: []bridge.Asset{photo("new")}, Next: "second"}, nil
+		}
+		return bridge.Page{Assets: []bridge.Asset{photo("new"), terminal}}, nil
+	}
+	e := engine(t, store, s, &targetFake{identity: "target"}, opts)
+	if err := e.Reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st := status(t, e)
+	if st.LastIncremental == nil || st.Confirmed != 1 {
+		t.Fatalf("shifted incremental scan did not complete: %+v", st)
+	}
+}
+
 func TestIncrementalFailureKeepsWatermarkAndResumesWithOverlap(t *testing.T) {
 	store, err := syncer.Open(t.TempDir())
 	if err != nil {
