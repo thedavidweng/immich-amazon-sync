@@ -135,7 +135,9 @@ func Open(dataDir string) (*Store, error) {
 		err = s.migrate()
 	}
 	if err == nil {
-		_, err = s.db.Exec("CREATE INDEX IF NOT EXISTS asset_state_errors ON assets(account_id,state,error_code)")
+		_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS asset_state_errors ON assets(account_id,state,error_code);
+			CREATE INDEX IF NOT EXISTS scope_assets_asset ON scope_assets(account_id,asset_id);
+			CREATE INDEX IF NOT EXISTS signals_asset ON signals(account_id,asset_id)`)
 	}
 	if err == nil {
 		_, err = s.db.Exec("UPDATE assets SET state='unconfirmed',error_code='upload_unconfirmed' WHERE state='running'")
