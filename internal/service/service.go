@@ -358,7 +358,7 @@ func Accounts(cfg config.Config, id string) ([]config.Account, error) {
 	return matches, nil
 }
 
-func newEngine(store *syncer.Store, cfg config.Config, account config.Account, state *accountState, logger *slog.Logger) (*syncer.Engine, [32]byte, error) {
+func newEngine(ctx context.Context, store *syncer.Store, cfg config.Config, account config.Account, state *accountState, logger *slog.Logger) (*syncer.Engine, [32]byte, error) {
 	secrets, err := account.Secrets()
 	if err != nil {
 		return nil, [32]byte{}, err
@@ -371,8 +371,15 @@ func newEngine(store *syncer.Store, cfg config.Config, account config.Account, s
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
+	parent := ""
+	if account.AmazonParent != "" {
+		parent, err = target.EnsureFolder(ctx, account.AmazonParent)
+		if err != nil {
+			return nil, [32]byte{}, err
+		}
+	}
 	engine, err := syncer.New(store, source, target, syncer.Options{
-		AccountID: account.ID, AlbumIDs: account.AlbumIDs, Library: account.Library,
+		AccountID: account.ID, ParentID: parent, AlbumIDs: account.AlbumIDs, Library: account.Library,
 		Filters: account.Policy(), AlbumSyncMode: account.AlbumMode(),
 		LivePhotoMode:            account.PairMode(),
 		Deletions:                account.Deletions,
@@ -397,7 +404,7 @@ func newEngine(store *syncer.Store, cfg config.Config, account config.Account, s
 func (s *Service) cycle(ctx context.Context, cfg config.Config, account config.Account, state *accountState, mode string) (AccountResult, error) {
 	started := time.Now()
 	result := AccountResult{Account: AccountHash(account.ID)}
-	engine, digest, err := newEngine(s.store, cfg, account, state, s.log)
+	engine, digest, err := newEngine(ctx, s.store, cfg, account, state, s.log)
 	if err == nil {
 		result.Status, err = engine.Status(ctx)
 	}
@@ -491,7 +498,7 @@ func (s *Service) Once(ctx context.Context, id string) (Report, error) {
 	return report, errors.Join(errs...)
 }
 
-func (s *Service) engine(id string) (*syncer.Engine, error) {
+func (s *Service) engine(ctx context.Context, id string) (*syncer.Engine, error) {
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
@@ -502,7 +509,7 @@ func (s *Service) engine(id string) (*syncer.Engine, error) {
 	if id == "" || len(accounts) != 1 {
 		return nil, errors.New("account_required")
 	}
-	engine, _, err := newEngine(s.store, cfg, accounts[0], s.accountState(accounts[0].ID), s.log)
+	engine, _, err := newEngine(ctx, s.store, cfg, accounts[0], s.accountState(accounts[0].ID), s.log)
 	return engine, err
 }
 
@@ -551,7 +558,7 @@ func (s *Service) DeletionPlan(ctx context.Context, id string) ([]DeletionReport
 	var jobs sync.WaitGroup
 	for i, account := range accounts {
 		jobs.Go(func() {
-			engine, _, err := newEngine(s.store, cfg, account, s.accountState(account.ID), s.log)
+			engine, _, err := newEngine(ctx, s.store, cfg, account, s.accountState(account.ID), s.log)
 			if err != nil {
 				reports[i] = DeletionReport{Account: AccountHash(account.ID)}
 				errs[i] = err
@@ -567,7 +574,7 @@ func (s *Service) DeletionPlan(ctx context.Context, id string) ([]DeletionReport
 }
 
 func (s *Service) Pause(ctx context.Context, id string, paused bool) error {
-	engine, err := s.engine(id)
+	engine, err := s.engine(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -579,7 +586,7 @@ func (s *Service) Pause(ctx context.Context, id string, paused bool) error {
 }
 
 func (s *Service) Retry(ctx context.Context, id string) error {
-	engine, err := s.engine(id)
+	engine, err := s.engine(ctx, id)
 	if err != nil {
 		return err
 	}

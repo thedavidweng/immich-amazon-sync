@@ -29,7 +29,7 @@ func (s *Service) StatusReport(ctx context.Context, id string) (Report, error) {
 	report := Report{Accounts: make([]AccountResult, len(accounts))}
 	for i, account := range accounts {
 		result := AccountResult{Account: AccountHash(account.ID), Code: "ok"}
-		engine, _, engineErr := newEngine(s.store, cfg, account, s.accountState(account.ID), s.log)
+		engine, _, engineErr := newEngine(ctx, s.store, cfg, account, s.accountState(account.ID), s.log)
 		if engineErr != nil {
 			result.Code = Code(engineErr)
 			report.Accounts[i] = result

@@ -95,6 +95,24 @@ func (s metadataSDK) RemoveAlbumMembers(ctx context.Context, id string, members 
 	return err
 }
 
+func (s metadataSDK) ListFolders(ctx context.Context, parentID string, limit, offset int) ([]aphotos.Node, int, error) {
+	type folders struct {
+		nodes []aphotos.Node
+		count int
+	}
+	out, err := metadataCall(ctx, func(ctx context.Context) (folders, error) {
+		nodes, count, err := s.Client.ListFolders(ctx, parentID, limit, offset)
+		return folders{nodes, count}, err
+	})
+	return out.nodes, out.count, err
+}
+
+func (s metadataSDK) CreateFolder(ctx context.Context, name, parentID string) (*aphotos.Node, error) {
+	return metadataCall(ctx, func(ctx context.Context) (*aphotos.Node, error) {
+		return s.Client.CreateFolder(ctx, name, parentID)
+	})
+}
+
 func (s metadataSDK) GetUsage(ctx context.Context) (*aphotos.Usage, error) {
 	return metadataCall(ctx, s.Client.GetUsage)
 }

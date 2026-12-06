@@ -42,11 +42,15 @@ type Config struct {
 }
 
 type Account struct {
-	ID           string   `json:"id"`
-	ImmichURL    string   `json:"immich_url"`
-	APIKeyFile   string   `json:"immich_api_key_file"`
-	AmazonRegion string   `json:"amazon_region"`
-	CookieFile   string   `json:"amazon_cookie_file"`
+	ID           string `json:"id"`
+	ImmichURL    string `json:"immich_url"`
+	APIKeyFile   string `json:"immich_api_key_file"`
+	AmazonRegion string `json:"amazon_region"`
+	CookieFile   string `json:"amazon_cookie_file"`
+	// AmazonParent is the destination Folder Node under the account root,
+	// given by exact name or by node ID with an "id:" prefix. Empty keeps
+	// uploads at the authenticated root.
+	AmazonParent string   `json:"amazon_parent,omitempty"`
 	AlbumIDs     []string `json:"album_ids"`
 	Library      bool     `json:"library"`
 	// IncludeVideos is the legacy video toggle. It is accepted only as a
@@ -307,6 +311,7 @@ func Load(path string) (Config, error) {
 			ID: "default", ImmichURL: os.Getenv("IMMICH_URL"),
 			APIKeyFile: os.Getenv("IMMICH_API_KEY_FILE"), apiKey: os.Getenv("IMMICH_API_KEY"),
 			AmazonRegion: os.Getenv("AMAZON_REGION"),
+			AmazonParent: os.Getenv("AMAZON_PARENT"),
 			CookieFile:   os.Getenv("AMAZON_COOKIE_FILE"), cookie: os.Getenv("AMAZON_COOKIE"),
 			AlbumIDs:                 splitIDs(os.Getenv("ALBUM_IDS")),
 			Library:                  library,
@@ -540,6 +545,9 @@ func (c Config) Validate() error {
 		if _, err := aphotos.ResolveRegion(aphotos.Region(account.AmazonRegion)); err != nil {
 			return errors.New("amazon_region_invalid")
 		}
+		if err := validParent(account.AmazonParent); err != nil {
+			return err
+		}
 		if (account.APIKeyFile == "" && account.apiKey == "") || (account.CookieFile == "" && account.cookie == "") {
 			return errors.New("credentials_required")
 		}
@@ -730,6 +738,21 @@ func splitIDs(value string) []string {
 		parts[i] = strings.TrimSpace(parts[i])
 	}
 	return parts
+}
+
+// validParent accepts an exact folder name or an "id:"-prefixed node ID.
+// A name is a single path segment; nested paths are rejected so a typo cannot
+// silently target an unintended tree.
+func validParent(value string) error {
+	if value == "" {
+		return nil
+	}
+	name, isID := strings.CutPrefix(value, "id:")
+	if isID && strings.TrimSpace(name) == "" || !isID &&
+		(strings.ContainsAny(value, "/\\\r\n") || value == "." || value == ".." || strings.TrimSpace(value) == "") {
+		return errors.New("amazon_parent_invalid")
+	}
+	return nil
 }
 
 func envBool(name string) (bool, error) {
