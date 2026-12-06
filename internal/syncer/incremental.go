@@ -102,6 +102,19 @@ func (e *Engine) incrementalPage(ctx context.Context) (result error) {
 		if a.ID == "" || a.Name == "" || a.Size < -1 {
 			return errors.New(bridge.Protocol)
 		}
+		seen, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO incremental_seen(account_id,asset_id) VALUES(?,?)",
+			e.opts.AccountID, a.ID)
+		if err != nil {
+			return errors.New("storage_unavailable")
+		}
+		if n, err := seen.RowsAffected(); err != nil || n == 0 {
+			// A repeat means the pages shifted and may have skipped an asset, so
+			// keep the previous watermark instead of advancing past it.
+			if _, err = tx.ExecContext(ctx, "UPDATE incremental SET started_at=? WHERE account_id=?",
+				updated.Add(2*time.Minute).UTC().Format(time.RFC3339Nano), e.opts.AccountID); err != nil {
+				return errors.New("storage_unavailable")
+			}
+		}
 		metadata, err := json.Marshal(a)
 		if err != nil {
 			return errors.New(bridge.Protocol)

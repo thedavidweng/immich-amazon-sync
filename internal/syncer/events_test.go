@@ -81,15 +81,21 @@ func TestIncrementalToleratesAssetRepeatedAcrossShiftingPages(t *testing.T) {
 	opts.Library, opts.AlbumIDs = true, nil
 	terminal := photo("terminal")
 	terminal.ExcludedReason = "hidden"
+	shifting := true
+	var starts []time.Time
 	s := &sourceFake{identity: "source", data: map[string]string{"new": "hello"}}
 	s.page = func(_ context.Context, scope bridge.Scope, cursor string) (bridge.Page, error) {
 		if scope.UpdatedAfter.IsZero() {
 			return bridge.Page{}, nil
 		}
 		if cursor == "" {
+			starts = append(starts, scope.UpdatedAfter)
 			return bridge.Page{Assets: []bridge.Asset{photo("new")}, Next: "second"}, nil
 		}
-		return bridge.Page{Assets: []bridge.Asset{photo("new"), terminal}}, nil
+		if shifting {
+			return bridge.Page{Assets: []bridge.Asset{photo("new"), terminal}}, nil
+		}
+		return bridge.Page{Assets: []bridge.Asset{terminal}}, nil
 	}
 	e := engine(t, store, s, &targetFake{identity: "target"}, opts)
 	if err := e.Reconcile(t.Context()); err != nil {
@@ -98,6 +104,15 @@ func TestIncrementalToleratesAssetRepeatedAcrossShiftingPages(t *testing.T) {
 	st := status(t, e)
 	if st.LastIncremental == nil || st.Confirmed != 1 {
 		t.Fatalf("shifted incremental scan did not complete: %+v", st)
+	}
+	shifting = false
+	for i := 0; i < 6 && len(starts) < 3; i++ {
+		if err := e.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(starts) != 3 || !starts[1].Equal(starts[0]) || !starts[2].After(starts[1]) {
+		t.Fatalf("shifted incremental scan advanced past possibly skipped assets: %v", starts)
 	}
 }
 

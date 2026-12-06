@@ -263,3 +263,43 @@ func TestAlbumAssociationRetriesWithoutUploadingAgainAndRenameKeepsOwnedID(t *te
 		t.Fatalf("album did not converge independently: %+v albums=%v names=%v creates=%d", st, d.albums, d.names, d.creates)
 	}
 }
+
+func TestShiftedAlbumPageNeverRemovesUnseenMember(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a, b, c := photo("one"), photo("two"), photo("three")
+	b.SHA1, c.SHA1 = "", ""
+	full := []bridge.Asset{a, b, c}
+	shifting := false
+	s := &sourceFake{identity: "source", data: map[string]string{"one": "hello", "two": "world", "three": "three"}}
+	s.page = func(_ context.Context, _ bridge.Scope, cursor string) (bridge.Page, error) {
+		if !shifting {
+			return bridge.Page{Assets: full}, nil
+		}
+		if cursor == "" {
+			return bridge.Page{Assets: []bridge.Asset{a, b}, Next: "x"}, nil
+		}
+		shifting = false
+		return bridge.Page{Assets: []bridge.Asset{b}}, nil
+	}
+	d := newAlbumTarget()
+	opts := options()
+	opts.AlbumSyncMode, opts.Deletions = bridge.AlbumSyncSelected, true
+	e := engine(t, store, s, d, opts)
+	if err := e.Once(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.albums["album-1"]) != 3 {
+		t.Fatalf("initial mirror incomplete: %v", d.albums)
+	}
+	shifting = true
+	if err := e.Once(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.removed) != 0 || len(d.albums["album-1"]) != 3 {
+		t.Fatalf("shifted page removed an unseen member: removed=%v albums=%v", d.removed, d.albums)
+	}
+}
