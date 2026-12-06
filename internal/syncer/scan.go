@@ -186,11 +186,20 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	shifted := false
 	for _, a := range p.Assets {
 		if a.ID == "" || a.Name == "" || a.Size < -1 {
 			_ = tx.Rollback()
 			return false, e.scanError(ctx, r, errors.New(bridge.Protocol))
 		}
+		var seen int
+		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM scope_assets
+			WHERE account_id=? AND scope=? AND asset_id=? AND generation=?`,
+			e.opts.AccountID, r.scope, a.ID, r.generation).Scan(&seen)
+		if err != nil {
+			return false, err
+		}
+		shifted = shifted || seen != 0
 		metadata, err := json.Marshal(a)
 		if err != nil {
 			return false, err
@@ -204,6 +213,19 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+	}
+	if shifted && r.album != "" && r.expected < 0 {
+		// Without a pinned count a shifted page may also have skipped a member,
+		// and album mirroring removes whatever this generation did not see.
+		if _, err = tx.ExecContext(ctx, `UPDATE rules SET generation=generation+1,cursor='',complete=0
+			WHERE account_id=? AND scope=?`, e.opts.AccountID, r.scope); err != nil {
+			return false, err
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM scan_cursors WHERE account_id=? AND scope=?",
+			e.opts.AccountID, r.scope); err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
 	}
 	if p.Next != "" {
 		if _, err = tx.ExecContext(ctx, "INSERT INTO scan_cursors(account_id,scope,token) VALUES(?,?,?)",
