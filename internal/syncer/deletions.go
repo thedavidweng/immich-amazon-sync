@@ -135,6 +135,7 @@ func (e *Engine) trashAsset(ctx context.Context, id string) error {
 	}
 	content := bridge.Content{
 		Name: asset.Name, MIME: asset.MIME, Size: size, MD5: md5, TakenAt: asset.TakenAt,
+		ParentID: e.opts.ParentID,
 	}
 	err = e.target.Trash(ctx, content, node)
 	if err == nil {

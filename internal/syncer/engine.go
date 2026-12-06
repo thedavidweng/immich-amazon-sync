@@ -19,7 +19,10 @@ import (
 )
 
 type Options struct {
-	AccountID     string
+	AccountID string
+	// ParentID is the verified destination Folder Node under the account
+	// root. Empty keeps uploads at the authenticated root.
+	ParentID      string
 	AlbumIDs      []string
 	Library       bool
 	Filters       filter.Policy

@@ -221,7 +221,7 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 		}
 	}
 	unlock = e.lockContent(j)
-	content := bridge.Content{Name: j.asset.Name, MIME: j.asset.MIME, MD5: j.md5, Size: j.size, TakenAt: j.asset.TakenAt}
+	content := bridge.Content{Name: j.asset.Name, MIME: j.asset.MIME, MD5: j.md5, Size: j.size, TakenAt: j.asset.TakenAt, ParentID: e.opts.ParentID}
 	// A crash or lost response after dispatch is never permission to POST again.
 	uncertain := j.state == "unconfirmed"
 	var known string

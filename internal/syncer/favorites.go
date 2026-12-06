@@ -363,7 +363,7 @@ func (e *Engine) favoriteContent(ctx context.Context, nodeID string) (bridge.Con
 	if err := json.Unmarshal([]byte(metadata), &asset); err != nil {
 		return bridge.Content{}, false, errors.New("storage_unavailable")
 	}
-	return bridge.Content{Name: asset.Name, MIME: asset.MIME, MD5: digest, Size: size, TakenAt: asset.TakenAt}, true, nil
+	return bridge.Content{Name: asset.Name, MIME: asset.MIME, MD5: digest, Size: size, TakenAt: asset.TakenAt, ParentID: e.opts.ParentID}, true, nil
 }
 
 func (e *Engine) settleFavorite(ctx context.Context, nodeID string, observed, applied bool, state string) error {

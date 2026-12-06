@@ -555,3 +555,21 @@ func TestTransferWindowValidationUsesTheSharedConstructor(t *testing.T) {
 		}
 	}
 }
+
+func TestInvalidAmazonParentIsAConfigurationError(t *testing.T) {
+	for _, value := range []string{"a/b", `a\b`, ".", "..", "id:"} {
+		t.Setenv("IMMICH_URL", "http://immich:2283")
+		t.Setenv("IMMICH_API_KEY", "source-secret")
+		t.Setenv("AMAZON_REGION", "ca")
+		t.Setenv("AMAZON_COOKIE", "destination-secret")
+		t.Setenv("ALBUM_IDS", "album-one")
+		cfg, err := config.Load("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Accounts[0].AmazonParent = value
+		if err := cfg.Validate(); err == nil || err.Error() != "amazon_parent_invalid" {
+			t.Fatalf("invalid parent %q accepted: %v", value, err)
+		}
+	}
+}

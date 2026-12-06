@@ -28,6 +28,7 @@ See [config.example.json](config.example.json) for the minimal deployment shape.
 | `immich_api_key_file` | required | File holding the source API key. |
 | `amazon_region` | required | Actual marketplace, validated against the SDK; no implicit US choice. |
 | `amazon_cookie_file` | required | File holding a Cookie header value. |
+| `amazon_parent` | empty (account root) | Destination Folder Node under the account root: an exact folder name (resolved once per sync cycle and created when absent; multiple same-name folders are `unconfirmed` and never adopted) or a node ID with the `id:` prefix (verified, never created). Names are single path segments — `/`, `\` and `.`/`..` return `amazon_parent_invalid`. Empty keeps uploads at the authenticated root. |
 | `album_ids` | empty | Explicit source album UUID allowlist. |
 | `library` | `false` | Deliberate whole-accessible-library choice, mutually exclusive with `album_ids`. |
 | `include_videos` | unset | Legacy video toggle accepted only for migration into `filters.media_types`; supplying both returns `filter_conflict`. |
