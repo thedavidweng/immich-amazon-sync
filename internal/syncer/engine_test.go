@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1350,5 +1351,172 @@ func TestSourceChangedConflictClearsWhenSourceSettles(t *testing.T) {
 	}
 	if st := status(t, e); st.Confirmed != 1 || st.Errors["source_changed"] != 0 || len(d.nodes) != 1 {
 		t.Fatalf("settled source kept the conflict: %+v nodes=%d", st, len(d.nodes))
+	}
+}
+
+func TestUnsetStagingFileLimitFollowsWorkers(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var assets []bridge.Asset
+	data := map[string]string{}
+	for i := range 8 {
+		id := fmt.Sprintf("img%02d", i)
+		asset := photo(id)
+		asset.SHA1 = ""
+		assets = append(assets, asset)
+		data[id] = id
+	}
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: assets}}, data: data}
+	d := &targetFake{identity: "target"}
+	// Every upload waits until all eight are in flight; a lower cap times out.
+	var active, peak atomic.Int32
+	var timedOut atomic.Bool
+	all := make(chan struct{})
+	d.upload = func(_ context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
+		defer active.Add(-1)
+		now := active.Add(1)
+		for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
+		}
+		if now == 8 {
+			close(all)
+		}
+		select {
+		case <-all:
+		case <-time.After(2 * time.Second):
+			timedOut.Store(true)
+		}
+		if _, err := io.ReadAll(r); err != nil {
+			return bridge.Node{}, err
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		n := bridge.Node{ID: c.Name, Name: c.Name, MD5: c.MD5, Size: c.Size}
+		d.nodes = append(d.nodes, n)
+		return n, nil
+	}
+	d.find = func(context.Context, bridge.Content) ([]bridge.Node, error) { return nil, nil }
+	opts := options()
+	opts.Workers, opts.MaxStagingFiles = 8, 0
+	e := engine(t, store, s, d, opts)
+	if err := e.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := status(t, e); st.Confirmed != 8 || peak.Load() != 8 || timedOut.Load() {
+		t.Fatalf("staging limit did not follow workers: peak=%d status=%+v", peak.Load(), st)
+	}
+}
+
+// Staging held by a sibling transfer is contention, not a failure: an original
+// that fits the empty budget must not spend its retries waiting for space.
+func TestStagingContentionDoesNotConsumeAttempts(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	one, two := photo("img01"), photo("img02")
+	one.SHA1, two.SHA1 = "", ""
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{one, two}}},
+		data: map[string]string{"img01": "img01", "img02": "img02"}}
+	d := &targetFake{identity: "target"}
+	d.upload = func(_ context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
+		time.Sleep(50 * time.Millisecond)
+		if _, err := io.ReadAll(r); err != nil {
+			return bridge.Node{}, err
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		n := bridge.Node{ID: c.Name, Name: c.Name, MD5: c.MD5, Size: c.Size}
+		d.nodes = append(d.nodes, n)
+		return n, nil
+	}
+	d.find = func(context.Context, bridge.Content) ([]bridge.Node, error) { return nil, nil }
+	opts := options()
+	opts.Workers, opts.MaxStagingFiles, opts.MaxStagingBytes, opts.MaxAttempts = 2, 2, 5, 1
+	e := engine(t, store, s, d, opts)
+	for range 3 {
+		if err := e.Once(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st := status(t, e); st.Confirmed != 2 || st.Blocked != 0 {
+		t.Fatalf("staging contention consumed retries: %+v", st)
+	}
+}
+
+// An original whose real bytes exceed the whole budget is a permanent staging
+// failure even when its source metadata claims it fits.
+func TestOriginalLargerThanBudgetIsNotTreatedAsContention(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	asset := photo("img01")
+	asset.SHA1 = ""
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{asset}}},
+		data: map[string]string{"img01": "img01-grew"}}
+	d := &targetFake{identity: "target"}
+	d.find = func(context.Context, bridge.Content) ([]bridge.Node, error) { return nil, nil }
+	opts := options()
+	opts.MaxStagingBytes, opts.MaxAttempts = 5, 1
+	e := engine(t, store, s, d, opts)
+	_ = e.Once(context.Background())
+	if st := status(t, e); st.Pending != 0 || st.Blocked != 1 || st.Errors["staging_quota"] != 1 {
+		t.Fatalf("oversized original was retried as contention: %+v", st)
+	}
+}
+
+// A staged original holds the budget its siblings wait for, so it must be
+// dispatched before rows that can only report staging_busy.
+func TestStagedOriginalIsDispatchedBeforeBusyRows(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	holder := photo("zzzzz")
+	holder.SHA1 = ""
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{holder}}},
+		data: map[string]string{"zzzzz": "zzzzz"}}
+	d := &targetFake{identity: "target"}
+	var reject atomic.Bool
+	reject.Store(true)
+	d.upload = func(_ context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
+		if reject.Load() {
+			return bridge.Node{}, &bridge.Error{Code: bridge.Quota}
+		}
+		if _, err := io.ReadAll(r); err != nil {
+			return bridge.Node{}, err
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		n := bridge.Node{ID: c.Name, Name: c.Name, MD5: c.MD5, Size: c.Size}
+		d.nodes = append(d.nodes, n)
+		return n, nil
+	}
+	d.find = func(context.Context, bridge.Content) ([]bridge.Node, error) { return nil, nil }
+	opts := options()
+	opts.Workers, opts.MaxStagingFiles, opts.MaxStagingBytes = 1, 2, 5
+	e := engine(t, store, s, d, opts)
+	_ = e.Once(context.Background())
+	if st := status(t, e); st.Staged != 1 {
+		t.Fatalf("holder was not left staged: %+v", st)
+	}
+	assets := []bridge.Asset{holder}
+	for i := range 70 {
+		a := photo(fmt.Sprintf("a%04d", i))
+		a.SHA1 = ""
+		assets = append(assets, a)
+		s.data[a.ID] = a.ID
+	}
+	s.pages[""] = bridge.Page{Assets: assets}
+	reject.Store(false)
+	_ = e.Once(context.Background())
+	if st := status(t, e); st.Staged != 0 || st.Confirmed == 0 {
+		t.Fatalf("staged holder starved behind busy rows: %+v", st)
 	}
 }

@@ -117,7 +117,7 @@ func (s metadataSDK) GetUsage(ctx context.Context) (*aphotos.Usage, error) {
 	return metadataCall(ctx, s.Client.GetUsage)
 }
 
-func New(region, cookie string) (*Client, error) {
+func New(region, cookie string, concurrency int) (*Client, error) {
 	cookie = strings.TrimSpace(cookie)
 	if strings.ContainsAny(cookie, "\r\n") {
 		return nil, &bridge.Error{Code: bridge.Authentication}
@@ -133,6 +133,7 @@ func New(region, cookie string) (*Client, error) {
 	}
 	sdk, err := aphotos.NewClient(aphotos.Options{
 		Region: aphotos.Region(region), Cookies: cookies, DisableRetries: true,
+		MaxMetadataConcurrency: concurrency, MaxUploadConcurrency: concurrency,
 		HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("credential_redirect_rejected")
 		}},

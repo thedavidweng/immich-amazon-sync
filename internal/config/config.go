@@ -27,7 +27,7 @@ type Config struct {
 	ScanInterval      string `json:"scan_interval"`
 	Workers           int    `json:"workers"`
 	MaxStagingBytes   int64  `json:"max_staging_bytes"`
-	MaxStagingFiles   int    `json:"max_staging_files"`
+	MaxStagingFiles   int    `json:"max_staging_files,omitempty"`
 	BytesPerSecond    int64  `json:"bytes_per_second"`
 	LogLevel          string `json:"log_level"`
 	AdminPasswordFile string `json:"admin_password_file,omitempty"`
@@ -236,7 +236,7 @@ const maxConfigBytes = 1 << 20
 func Load(path string) (Config, error) {
 	cfg := Config{
 		DataDir: "data", Listen: "127.0.0.1:8080", ScanInterval: "15m",
-		Workers: 2, MaxStagingBytes: 10 << 30, MaxStagingFiles: 2, LogLevel: "info",
+		Workers: 4, MaxStagingBytes: 10 << 30, LogLevel: "info",
 	}
 	if path != "" {
 		f, err := os.Open(path)
@@ -495,7 +495,7 @@ func (c Config) Validate() error {
 	if err != nil || duration < time.Second {
 		return errors.New("scan_interval_invalid")
 	}
-	if c.Workers < 1 || c.Workers > 16 || c.MaxStagingFiles < 1 || c.MaxStagingBytes < 1 || c.BytesPerSecond < 0 {
+	if c.Workers < 1 || c.Workers > 8 || c.MaxStagingFiles < 0 || c.MaxStagingBytes < 1 || c.BytesPerSecond < 0 {
 		return errors.New("resource_limits_invalid")
 	}
 	switch c.LogLevel {

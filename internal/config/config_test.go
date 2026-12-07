@@ -34,7 +34,7 @@ func TestExplicitScopeAndSecretFiles(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Accounts) != 1 || cfg.ScanInterval != "15m" || cfg.Workers != 2 {
+	if len(cfg.Accounts) != 1 || cfg.ScanInterval != "15m" || cfg.Workers != 4 || cfg.MaxStagingFiles != 0 {
 		t.Fatalf("unexpected defaults: %#v", cfg)
 	}
 	saved := filepath.Join(dir, "saved.json")
@@ -152,6 +152,18 @@ func TestDeletionPropagationRequiresTypedConfirmation(t *testing.T) {
 	off.Accounts[0].Deletions = false
 	if err := off.Validate(); err != nil {
 		t.Fatalf("disabled deletion was gated: %v", err)
+	}
+}
+
+// Workers mirror the Amazon Photos desktop app: four by default, eight at most.
+func TestWorkerBoundsMatchDesktopApp(t *testing.T) {
+	for workers, code := range map[int]string{0: "resource_limits_invalid", 1: "", 8: "", 9: "resource_limits_invalid"} {
+		cfg := deletionConfig("")
+		cfg.Accounts[0].Deletions = false
+		cfg.Workers, cfg.MaxStagingFiles = workers, 0
+		if err := cfg.Validate(); (err == nil) != (code == "") || (err != nil && err.Error() != code) {
+			t.Errorf("workers=%d: got %v, want %q", workers, err, code)
+		}
 	}
 }
 

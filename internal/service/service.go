@@ -367,7 +367,7 @@ func newEngine(ctx context.Context, store *syncer.Store, cfg config.Config, acco
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
-	target, err := amazon.New(account.AmazonRegion, secrets.Cookie)
+	target, err := amazon.New(account.AmazonRegion, secrets.Cookie, cfg.Workers)
 	if err != nil {
 		return nil, [32]byte{}, err
 	}

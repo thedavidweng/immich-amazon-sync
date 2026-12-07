@@ -147,7 +147,7 @@ func diagnoseAccount(ctx context.Context, account config.Account) (AccountDiagno
 	if account.AmazonRegion == "" {
 		record("amazon_configuration", errors.New("amazon_region_required"))
 	} else {
-		target, err := amazon.New(account.AmazonRegion, secrets.Cookie)
+		target, err := amazon.New(account.AmazonRegion, secrets.Cookie, 0)
 		if err == nil {
 			var capabilities bridge.Capabilities
 			capabilities, err = target.Probe(ctx)

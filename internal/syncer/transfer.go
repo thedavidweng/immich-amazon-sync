@@ -55,6 +55,10 @@ const videoHoldSQL = `(?=0 OR (CASE WHEN coalesce(json_extract(a.metadata,'$.kin
 // persisted as a failure and never consumes a retry.
 var errWindowClosed = errors.New("transfer_window_closed")
 
+// errStagingBusy marks an original that fits the empty staging budget but lost
+// the space to sibling transfers. It is retried next run without spending an attempt.
+var errStagingBusy = errors.New("staging_busy")
+
 func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 	var selectMu sync.Mutex
 	var windowClosed atomic.Bool
@@ -104,6 +108,9 @@ func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 	return nil
 }
 
+// nextJob keeps priority order until staging contention appears, then
+// dispatches rows holding a staged original first: they release the budget
+// that staging_busy rows wait for.
 func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, error) {
 	now := e.opts.Now()
 	deferAllowed := 0
@@ -118,8 +125,8 @@ func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, 
 		WHERE account_id=? AND state IN ('pending','staged','deferred','unconfirmed','failed') AND next_at<=? AND `+e.attemptLimit("")+`
 		AND error_code!='source_changed' AND (state!='deferred' OR ?)
 		AND (state='unconfirmed' OR `+videoHoldSQL+`)
-		AND `+e.eligibleSQL()+` ORDER BY priority DESC,id LIMIT 64`,
-		e.opts.AccountID, now.UnixMilli(), deferAllowed, videoHold)
+		AND `+e.eligibleSQL()+` ORDER BY (? AND stage_name!='') DESC,priority DESC,id LIMIT 64`,
+		e.opts.AccountID, now.UnixMilli(), deferAllowed, videoHold, e.stagingBusy.Load())
 	if err != nil {
 		return nil, errors.New("storage_unavailable")
 	}
@@ -169,13 +176,17 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 	var unlock func()
 	defer func() {
 		// Persist the outcome before allowing another worker to use this content.
-		if result != nil && !errors.Is(result, errWindowClosed) {
+		if result != nil && !errors.Is(result, errWindowClosed) && !errors.Is(result, errStagingBusy) {
 			result = e.fail(ctx, *j, result)
 		}
 		if unlock != nil {
 			unlock()
 		}
 		e.logJob(context.WithoutCancel(ctx), j, started, result)
+		if errors.Is(result, errStagingBusy) {
+			e.stagingBusy.Store(true)
+			result = nil
+		}
 	}()
 	if j.state != "unconfirmed" {
 		// Only a durable Live Photo relationship makes a hidden companion
@@ -389,6 +400,8 @@ func (e *Engine) logJob(ctx context.Context, j *job, started time.Time, result e
 	switch {
 	case errors.Is(result, errWindowClosed):
 		stage, code = "deferred", "transfer_window_closed"
+	case errors.Is(result, errStagingBusy):
+		code = "staging_busy"
 	case result != nil:
 		code = errorCode(result)
 		stage = "failed"
@@ -576,9 +589,13 @@ func (e *Engine) fail(ctx context.Context, j job, err error) error {
 func (e *Engine) stage(ctx context.Context, j *job) (result error) {
 	dir := filepath.Join(e.store.dir, "staging")
 	e.store.staging.Lock()
-	if e.store.stageFiles >= e.opts.MaxStagingFiles || j.asset.Size > e.opts.MaxStagingBytes-e.store.stageBytes {
+	if j.asset.Size > e.opts.MaxStagingBytes {
 		e.store.staging.Unlock()
 		return errors.New("staging_quota")
+	}
+	if e.store.stageFiles >= e.opts.MaxStagingFiles || j.asset.Size > e.opts.MaxStagingBytes-e.store.stageBytes {
+		e.store.staging.Unlock()
+		return errStagingBusy
 	}
 	f, err := os.CreateTemp(dir, "original-")
 	if err == nil {
@@ -592,7 +609,13 @@ func (e *Engine) stage(ctx context.Context, j *job) (result error) {
 	defer func() {
 		f.Close()
 		if j.stage == "" {
-			result = errors.Join(result, e.store.removeStage(filepath.Base(path)))
+			cleanup := e.store.removeStage(filepath.Base(path))
+			if cleanup != nil && errors.Is(result, errStagingBusy) {
+				// A leaked partial file is a storage fault, not contention.
+				result = cleanup
+			} else {
+				result = errors.Join(result, cleanup)
+			}
 		}
 	}()
 	original, err := e.openOriginal(ctx, j)
@@ -731,20 +754,28 @@ func (r *rateReader) Read(p []byte) (int, error) {
 }
 
 type quotaWriter struct {
-	e    *Engine
-	file *os.File
+	e       *Engine
+	file    *os.File
+	written int64
 }
 
+// Write fails permanently only when this original alone exceeds the budget;
+// space held by sibling transfers is reported as errStagingBusy.
 func (w *quotaWriter) Write(p []byte) (int, error) {
 	s := w.e.store
 	s.staging.Lock()
-	if int64(len(p)) > w.e.opts.MaxStagingBytes-s.stageBytes {
+	if w.written+int64(len(p)) > w.e.opts.MaxStagingBytes {
 		s.staging.Unlock()
 		return 0, errors.New("staging_quota")
+	}
+	if int64(len(p)) > w.e.opts.MaxStagingBytes-s.stageBytes {
+		s.staging.Unlock()
+		return 0, errStagingBusy
 	}
 	s.stageBytes += int64(len(p))
 	s.staging.Unlock()
 	n, err := w.file.Write(p)
+	w.written += int64(n)
 	s.staging.Lock()
 	s.stageBytes -= int64(len(p) - n)
 	s.staging.Unlock()
