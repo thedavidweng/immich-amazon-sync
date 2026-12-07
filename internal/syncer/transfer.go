@@ -108,8 +108,9 @@ func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 	return nil
 }
 
-// nextJob dispatches rows holding a staged original first: they release the
-// budget that staging_busy rows wait for.
+// nextJob keeps priority order until staging contention appears, then
+// dispatches rows holding a staged original first: they release the budget
+// that staging_busy rows wait for.
 func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, error) {
 	now := e.opts.Now()
 	deferAllowed := 0
@@ -124,8 +125,8 @@ func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, 
 		WHERE account_id=? AND state IN ('pending','staged','deferred','unconfirmed','failed') AND next_at<=? AND `+e.attemptLimit("")+`
 		AND error_code!='source_changed' AND (state!='deferred' OR ?)
 		AND (state='unconfirmed' OR `+videoHoldSQL+`)
-		AND `+e.eligibleSQL()+` ORDER BY stage_name!='' DESC,priority DESC,id LIMIT 64`,
-		e.opts.AccountID, now.UnixMilli(), deferAllowed, videoHold)
+		AND `+e.eligibleSQL()+` ORDER BY (? AND stage_name!='') DESC,priority DESC,id LIMIT 64`,
+		e.opts.AccountID, now.UnixMilli(), deferAllowed, videoHold, e.stagingBusy.Load())
 	if err != nil {
 		return nil, errors.New("storage_unavailable")
 	}
@@ -183,6 +184,7 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 		}
 		e.logJob(context.WithoutCancel(ctx), j, started, result)
 		if errors.Is(result, errStagingBusy) {
+			e.stagingBusy.Store(true)
 			result = nil
 		}
 	}()

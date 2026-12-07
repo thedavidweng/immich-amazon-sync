@@ -157,7 +157,10 @@ type Engine struct {
 	contents  map[string]*contentLock
 	videoHold atomic.Bool
 	quotaHold atomic.Bool
-	direct    *direct.Set
+	// stagingBusy records contention in the current run so staged holders
+	// are dispatched first; otherwise priority order is unchanged.
+	stagingBusy atomic.Bool
+	direct      *direct.Set
 }
 
 func New(store *Store, source bridge.Source, target bridge.Target, opts Options) (*Engine, error) {
@@ -735,6 +738,7 @@ func (e *Engine) run(ctx context.Context, full, incremental bool) error {
 	}
 	e.videoHold.Store(usage.VideoHold)
 	e.quotaHold.Store(usage.QuotaHold)
+	e.stagingBusy.Store(false)
 	// A full pass or a periodic reconcile reads the authoritative accessible
 	// album listing; bounded continuations keep the discovered set stable so an
 	// in-flight album scan is not interrupted. A failed listing changes nothing.
