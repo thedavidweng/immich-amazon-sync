@@ -1371,13 +1371,20 @@ func TestUnsetStagingFileLimitFollowsWorkers(t *testing.T) {
 	}
 	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: assets}}, data: data}
 	d := &targetFake{identity: "target"}
+	// Every upload waits until all eight are in flight; a lower cap times out.
 	var active, peak atomic.Int32
+	all := make(chan struct{})
 	d.upload = func(_ context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
 		now := active.Add(1)
 		for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
 		}
-		time.Sleep(50 * time.Millisecond)
-		active.Add(-1)
+		if now == 8 {
+			close(all)
+		}
+		select {
+		case <-all:
+		case <-time.After(2 * time.Second):
+		}
 		if _, err := io.ReadAll(r); err != nil {
 			return bridge.Node{}, err
 		}
