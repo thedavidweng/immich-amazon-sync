@@ -108,6 +108,8 @@ func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 	return nil
 }
 
+// nextJob dispatches rows holding a staged original first: they release the
+// budget that staging_busy rows wait for.
 func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, error) {
 	now := e.opts.Now()
 	deferAllowed := 0
@@ -122,7 +124,7 @@ func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, 
 		WHERE account_id=? AND state IN ('pending','staged','deferred','unconfirmed','failed') AND next_at<=? AND `+e.attemptLimit("")+`
 		AND error_code!='source_changed' AND (state!='deferred' OR ?)
 		AND (state='unconfirmed' OR `+videoHoldSQL+`)
-		AND `+e.eligibleSQL()+` ORDER BY priority DESC,id LIMIT 64`,
+		AND `+e.eligibleSQL()+` ORDER BY stage_name!='' DESC,priority DESC,id LIMIT 64`,
 		e.opts.AccountID, now.UnixMilli(), deferAllowed, videoHold)
 	if err != nil {
 		return nil, errors.New("storage_unavailable")
@@ -605,7 +607,13 @@ func (e *Engine) stage(ctx context.Context, j *job) (result error) {
 	defer func() {
 		f.Close()
 		if j.stage == "" {
-			result = errors.Join(result, e.store.removeStage(filepath.Base(path)))
+			cleanup := e.store.removeStage(filepath.Base(path))
+			if cleanup != nil && errors.Is(result, errStagingBusy) {
+				// A leaked partial file is a storage fault, not contention.
+				result = cleanup
+			} else {
+				result = errors.Join(result, cleanup)
+			}
 		}
 	}()
 	original, err := e.openOriginal(ctx, j)

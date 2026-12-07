@@ -1373,8 +1373,10 @@ func TestUnsetStagingFileLimitFollowsWorkers(t *testing.T) {
 	d := &targetFake{identity: "target"}
 	// Every upload waits until all eight are in flight; a lower cap times out.
 	var active, peak atomic.Int32
+	var timedOut atomic.Bool
 	all := make(chan struct{})
 	d.upload = func(_ context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
+		defer active.Add(-1)
 		now := active.Add(1)
 		for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
 		}
@@ -1384,6 +1386,7 @@ func TestUnsetStagingFileLimitFollowsWorkers(t *testing.T) {
 		select {
 		case <-all:
 		case <-time.After(2 * time.Second):
+			timedOut.Store(true)
 		}
 		if _, err := io.ReadAll(r); err != nil {
 			return bridge.Node{}, err
@@ -1401,7 +1404,7 @@ func TestUnsetStagingFileLimitFollowsWorkers(t *testing.T) {
 	if err := e.Once(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if st := status(t, e); st.Confirmed != 8 || peak.Load() != 8 {
+	if st := status(t, e); st.Confirmed != 8 || peak.Load() != 8 || timedOut.Load() {
 		t.Fatalf("staging limit did not follow workers: peak=%d status=%+v", peak.Load(), st)
 	}
 }
@@ -1464,5 +1467,56 @@ func TestOriginalLargerThanBudgetIsNotTreatedAsContention(t *testing.T) {
 	_ = e.Once(context.Background())
 	if st := status(t, e); st.Pending != 0 || st.Blocked != 1 || st.Errors["staging_quota"] != 1 {
 		t.Fatalf("oversized original was retried as contention: %+v", st)
+	}
+}
+
+// A staged original holds the budget its siblings wait for, so it must be
+// dispatched before rows that can only report staging_busy.
+func TestStagedOriginalIsDispatchedBeforeBusyRows(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	holder := photo("zzzzz")
+	holder.SHA1 = ""
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{holder}}},
+		data: map[string]string{"zzzzz": "zzzzz"}}
+	d := &targetFake{identity: "target"}
+	var reject atomic.Bool
+	reject.Store(true)
+	d.upload = func(_ context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
+		if reject.Load() {
+			return bridge.Node{}, &bridge.Error{Code: bridge.Quota}
+		}
+		if _, err := io.ReadAll(r); err != nil {
+			return bridge.Node{}, err
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		n := bridge.Node{ID: c.Name, Name: c.Name, MD5: c.MD5, Size: c.Size}
+		d.nodes = append(d.nodes, n)
+		return n, nil
+	}
+	d.find = func(context.Context, bridge.Content) ([]bridge.Node, error) { return nil, nil }
+	opts := options()
+	opts.Workers, opts.MaxStagingFiles, opts.MaxStagingBytes = 1, 2, 5
+	e := engine(t, store, s, d, opts)
+	_ = e.Once(context.Background())
+	if st := status(t, e); st.Staged != 1 {
+		t.Fatalf("holder was not left staged: %+v", st)
+	}
+	assets := []bridge.Asset{holder}
+	for i := range 70 {
+		a := photo(fmt.Sprintf("a%04d", i))
+		a.SHA1 = ""
+		assets = append(assets, a)
+		s.data[a.ID] = a.ID
+	}
+	s.pages[""] = bridge.Page{Assets: assets}
+	reject.Store(false)
+	_ = e.Once(context.Background())
+	if st := status(t, e); st.Staged != 0 || st.Confirmed == 0 {
+		t.Fatalf("staged holder starved behind busy rows: %+v", st)
 	}
 }
