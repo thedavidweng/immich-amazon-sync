@@ -223,9 +223,6 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 				return e.deferUpload(ctx, j)
 			}
 			if err := e.stage(ctx, j); err != nil {
-				if errorCode(err) == "staging_quota" && j.asset.Size > 0 && j.asset.Size <= e.opts.MaxStagingBytes {
-					return errStagingBusy
-				}
 				return err
 			}
 		}
@@ -588,9 +585,13 @@ func (e *Engine) fail(ctx context.Context, j job, err error) error {
 func (e *Engine) stage(ctx context.Context, j *job) (result error) {
 	dir := filepath.Join(e.store.dir, "staging")
 	e.store.staging.Lock()
-	if e.store.stageFiles >= e.opts.MaxStagingFiles || j.asset.Size > e.opts.MaxStagingBytes-e.store.stageBytes {
+	if j.asset.Size > e.opts.MaxStagingBytes {
 		e.store.staging.Unlock()
 		return errors.New("staging_quota")
+	}
+	if e.store.stageFiles >= e.opts.MaxStagingFiles || j.asset.Size > e.opts.MaxStagingBytes-e.store.stageBytes {
+		e.store.staging.Unlock()
+		return errStagingBusy
 	}
 	f, err := os.CreateTemp(dir, "original-")
 	if err == nil {
@@ -743,20 +744,28 @@ func (r *rateReader) Read(p []byte) (int, error) {
 }
 
 type quotaWriter struct {
-	e    *Engine
-	file *os.File
+	e       *Engine
+	file    *os.File
+	written int64
 }
 
+// Write fails permanently only when this original alone exceeds the budget;
+// space held by sibling transfers is reported as errStagingBusy.
 func (w *quotaWriter) Write(p []byte) (int, error) {
 	s := w.e.store
 	s.staging.Lock()
-	if int64(len(p)) > w.e.opts.MaxStagingBytes-s.stageBytes {
+	if w.written+int64(len(p)) > w.e.opts.MaxStagingBytes {
 		s.staging.Unlock()
 		return 0, errors.New("staging_quota")
+	}
+	if int64(len(p)) > w.e.opts.MaxStagingBytes-s.stageBytes {
+		s.staging.Unlock()
+		return 0, errStagingBusy
 	}
 	s.stageBytes += int64(len(p))
 	s.staging.Unlock()
 	n, err := w.file.Write(p)
+	w.written += int64(n)
 	s.staging.Lock()
 	s.stageBytes -= int64(len(p) - n)
 	s.staging.Unlock()

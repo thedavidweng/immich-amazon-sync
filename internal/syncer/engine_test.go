@@ -1436,3 +1436,26 @@ func TestStagingContentionDoesNotConsumeAttempts(t *testing.T) {
 		t.Fatalf("staging contention consumed retries: %+v", st)
 	}
 }
+
+// An original whose real bytes exceed the whole budget is a permanent staging
+// failure even when its source metadata claims it fits.
+func TestOriginalLargerThanBudgetIsNotTreatedAsContention(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	asset := photo("img01")
+	asset.SHA1 = ""
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{asset}}},
+		data: map[string]string{"img01": "img01-grew"}}
+	d := &targetFake{identity: "target"}
+	d.find = func(context.Context, bridge.Content) ([]bridge.Node, error) { return nil, nil }
+	opts := options()
+	opts.MaxStagingBytes, opts.MaxAttempts = 5, 1
+	e := engine(t, store, s, d, opts)
+	_ = e.Once(context.Background())
+	if st := status(t, e); st.Pending != 0 || st.Blocked != 1 || st.Errors["staging_quota"] != 1 {
+		t.Fatalf("oversized original was retried as contention: %+v", st)
+	}
+}
