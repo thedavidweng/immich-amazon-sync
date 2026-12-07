@@ -1,7 +1,7 @@
 [tools]
 go = "1.27.4"
 golangci-lint = "2.15.0"
-hk = "2.14.0"
+hk = "2.15.0"
 "aqua:jdx/jactionlint" = "2.7.0"
 zizmor = "1.33.1"
 
