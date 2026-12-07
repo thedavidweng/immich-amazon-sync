@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1350,5 +1351,50 @@ func TestSourceChangedConflictClearsWhenSourceSettles(t *testing.T) {
 	}
 	if st := status(t, e); st.Confirmed != 1 || st.Errors["source_changed"] != 0 || len(d.nodes) != 1 {
 		t.Fatalf("settled source kept the conflict: %+v nodes=%d", st, len(d.nodes))
+	}
+}
+
+func TestUnsetStagingFileLimitFollowsWorkers(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var assets []bridge.Asset
+	data := map[string]string{}
+	for i := range 8 {
+		id := fmt.Sprintf("img%02d", i)
+		asset := photo(id)
+		asset.SHA1 = ""
+		assets = append(assets, asset)
+		data[id] = id
+	}
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: assets}}, data: data}
+	d := &targetFake{identity: "target"}
+	var active, peak atomic.Int32
+	d.upload = func(_ context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
+		now := active.Add(1)
+		for old := peak.Load(); now > old && !peak.CompareAndSwap(old, now); old = peak.Load() {
+		}
+		time.Sleep(50 * time.Millisecond)
+		active.Add(-1)
+		if _, err := io.ReadAll(r); err != nil {
+			return bridge.Node{}, err
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		n := bridge.Node{ID: c.Name, Name: c.Name, MD5: c.MD5, Size: c.Size}
+		d.nodes = append(d.nodes, n)
+		return n, nil
+	}
+	d.find = func(context.Context, bridge.Content) ([]bridge.Node, error) { return nil, nil }
+	opts := options()
+	opts.Workers, opts.MaxStagingFiles = 8, 0
+	e := engine(t, store, s, d, opts)
+	if err := e.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := status(t, e); st.Confirmed != 8 || peak.Load() != 8 {
+		t.Fatalf("staging limit did not follow workers: peak=%d status=%+v", peak.Load(), st)
 	}
 }

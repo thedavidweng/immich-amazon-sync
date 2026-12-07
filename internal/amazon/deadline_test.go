@@ -49,7 +49,7 @@ func TestMetadataDeadlineBoundsHeadersAndBody(t *testing.T) {
 				for _, key := range rc.RequiredCookies {
 					cookies = append(cookies, key+"=test-secret")
 				}
-				c, err := amazon.New("us", strings.Join(cookies, "; "))
+				c, err := amazon.New("us", strings.Join(cookies, "; "), 0)
 				if err != nil {
 					t.Fatal(err)
 				}

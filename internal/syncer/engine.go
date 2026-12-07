@@ -194,13 +194,13 @@ func New(store *Store, source bridge.Source, target bridge.Target, opts Options)
 		return nil, errors.New("invalid_options")
 	}
 	if opts.Workers == 0 {
-		opts.Workers = 2
+		opts.Workers = 4
 	}
 	if opts.MaxStagingBytes == 0 {
 		opts.MaxStagingBytes = 10 << 30
 	}
 	if opts.MaxStagingFiles == 0 {
-		opts.MaxStagingFiles = 2
+		opts.MaxStagingFiles = opts.Workers
 	}
 	if opts.MaxAttempts == 0 {
 		opts.MaxAttempts = defaultMaxAttempts

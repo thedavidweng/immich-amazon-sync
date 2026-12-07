@@ -10,9 +10,9 @@ See [config.example.json](config.example.json) for the minimal deployment shape.
 | `data_dir` | `data` | SQLite, lock and bounded staging; container overrides to `/data`. |
 | `listen` | `127.0.0.1:8080` | HTTP listen address; container overrides to `0.0.0.0:8080`. |
 | `scan_interval` | `15m` | Periodic reconciliation interval, at least one second; not a cycle deadline or backfill delay. |
-| `workers` | `2` | Configured worker limit, 1..16; no throughput guarantee. |
+| `workers` | `4` | Concurrent transfers and Amazon requests, 1..8; matches the Amazon Photos desktop app (default 4, maximum 8). Amazon publishes no limits; raise to 8 only while `rate_limited` stays at zero. No throughput guarantee. |
 | `max_staging_bytes` | `10737418240` | Positive total staging budget, 10 GiB. |
-| `max_staging_files` | `2` | Positive staging file count limit. |
+| `max_staging_files` | `workers` | Optional staging file count limit; unset follows `workers`. A lower value also caps concurrency. |
 | `bytes_per_second` | `0` | Nonnegative configured transfer limit; zero disables the cap. |
 | `log_level` | `info` | `debug`, `info`, `warn`, `error`. |
 | `admin_password_file` | unset | Optional mounted admin passphrase file, at least 12 characters; enables the local UI. |
