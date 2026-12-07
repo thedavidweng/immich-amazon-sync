@@ -12,7 +12,7 @@ See [config.example.json](config.example.json) for the minimal deployment shape.
 | `scan_interval` | `15m` | Periodic reconciliation interval, at least one second; not a cycle deadline or backfill delay. |
 | `workers` | `4` | Concurrent transfers and Amazon requests, 1..8; matches the Amazon Photos desktop app (default 4, maximum 8). Amazon publishes no limits; raise to 8 only while `rate_limited` stays at zero. No throughput guarantee. |
 | `max_staging_bytes` | `10737418240` | Positive total staging budget, 10 GiB. |
-| `max_staging_files` | `workers` | Optional staging file count limit; unset follows `workers`. A lower value also caps concurrency. |
+| `max_staging_files` | `workers` | Optional staging file count limit; unset follows `workers`. A lower value also caps concurrency. An original that fits the empty budget but finds it held by sibling transfers logs `staging_busy` and retries next run without spending an attempt; only an original larger than `max_staging_bytes` fails with `staging_quota`. |
 | `bytes_per_second` | `0` | Nonnegative configured transfer limit; zero disables the cap. |
 | `log_level` | `info` | `debug`, `info`, `warn`, `error`. |
 | `admin_password_file` | unset | Optional mounted admin passphrase file, at least 12 characters; enables the local UI. |

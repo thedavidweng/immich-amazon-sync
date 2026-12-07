@@ -1398,3 +1398,41 @@ func TestUnsetStagingFileLimitFollowsWorkers(t *testing.T) {
 		t.Fatalf("staging limit did not follow workers: peak=%d status=%+v", peak.Load(), st)
 	}
 }
+
+// Staging held by a sibling transfer is contention, not a failure: an original
+// that fits the empty budget must not spend its retries waiting for space.
+func TestStagingContentionDoesNotConsumeAttempts(t *testing.T) {
+	store, err := syncer.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	one, two := photo("img01"), photo("img02")
+	one.SHA1, two.SHA1 = "", ""
+	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{one, two}}},
+		data: map[string]string{"img01": "img01", "img02": "img02"}}
+	d := &targetFake{identity: "target"}
+	d.upload = func(_ context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
+		time.Sleep(50 * time.Millisecond)
+		if _, err := io.ReadAll(r); err != nil {
+			return bridge.Node{}, err
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		n := bridge.Node{ID: c.Name, Name: c.Name, MD5: c.MD5, Size: c.Size}
+		d.nodes = append(d.nodes, n)
+		return n, nil
+	}
+	d.find = func(context.Context, bridge.Content) ([]bridge.Node, error) { return nil, nil }
+	opts := options()
+	opts.Workers, opts.MaxStagingFiles, opts.MaxStagingBytes, opts.MaxAttempts = 2, 2, 5, 1
+	e := engine(t, store, s, d, opts)
+	for range 3 {
+		if err := e.Once(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st := status(t, e); st.Confirmed != 2 || st.Blocked != 0 {
+		t.Fatalf("staging contention consumed retries: %+v", st)
+	}
+}

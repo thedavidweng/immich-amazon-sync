@@ -55,6 +55,10 @@ const videoHoldSQL = `(?=0 OR (CASE WHEN coalesce(json_extract(a.metadata,'$.kin
 // persisted as a failure and never consumes a retry.
 var errWindowClosed = errors.New("transfer_window_closed")
 
+// errStagingBusy marks an original that fits the empty staging budget but lost
+// the space to sibling transfers. It is retried next run without spending an attempt.
+var errStagingBusy = errors.New("staging_busy")
+
 func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 	var selectMu sync.Mutex
 	var windowClosed atomic.Bool
@@ -169,13 +173,16 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 	var unlock func()
 	defer func() {
 		// Persist the outcome before allowing another worker to use this content.
-		if result != nil && !errors.Is(result, errWindowClosed) {
+		if result != nil && !errors.Is(result, errWindowClosed) && !errors.Is(result, errStagingBusy) {
 			result = e.fail(ctx, *j, result)
 		}
 		if unlock != nil {
 			unlock()
 		}
 		e.logJob(context.WithoutCancel(ctx), j, started, result)
+		if errors.Is(result, errStagingBusy) {
+			result = nil
+		}
 	}()
 	if j.state != "unconfirmed" {
 		// Only a durable Live Photo relationship makes a hidden companion
@@ -216,6 +223,9 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 				return e.deferUpload(ctx, j)
 			}
 			if err := e.stage(ctx, j); err != nil {
+				if errorCode(err) == "staging_quota" && j.asset.Size > 0 && j.asset.Size <= e.opts.MaxStagingBytes {
+					return errStagingBusy
+				}
 				return err
 			}
 		}
@@ -389,6 +399,8 @@ func (e *Engine) logJob(ctx context.Context, j *job, started time.Time, result e
 	switch {
 	case errors.Is(result, errWindowClosed):
 		stage, code = "deferred", "transfer_window_closed"
+	case errors.Is(result, errStagingBusy):
+		code = "staging_busy"
 	case result != nil:
 		code = errorCode(result)
 		stage = "failed"
