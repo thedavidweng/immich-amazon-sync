@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main, feat/implement-spec]
+    branches: [main]
   pull_request:
   workflow_call:
 
@@ -27,7 +27,7 @@ jobs:
         uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           install_args: go golangci-lint
-          cache: "false"
+          cache: "true"
       - name: Workflow safety and syntax
         id: workflows
         uses: jdx/jactionlint@72c00452809bcca05b8bc12acdcf15dd7a9c1c5e # v2.6.0
