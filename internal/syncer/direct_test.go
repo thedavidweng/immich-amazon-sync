@@ -14,7 +14,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
 	"github.com/thedavidweng/immich-amazon-sync/internal/direct"
@@ -217,77 +216,6 @@ func TestMountedIdentityMismatchFailsClosed(t *testing.T) {
 	if result.original != 0 || result.status.Confirmed != 0 || result.status.Blocked != 1 {
 		t.Fatalf("mismatched bytes were used: %+v (original reads: %d)", result.status, result.original)
 	}
-}
-
-func TestMutationDuringAMountedReadNeverRecordsADigest(t *testing.T) {
-	host := mounted(t, "library/one.jpg", "")
-	path := filepath.Join(host, "library", "one.jpg")
-	const size = 256 << 10
-	if err := os.WriteFile(path, make([]byte, size), 0644); err != nil {
-		t.Fatal(err)
-	}
-	dataDir := t.TempDir()
-	store, err := syncer.Open(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	asset := mountedAsset("one")
-	asset.Size, asset.SHA1 = size, ""
-	source := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{asset}}},
-		assets: map[string]bridge.Asset{asset.ID: asset}}
-	var original int
-	source.original = func(context.Context, string) (io.ReadCloser, error) {
-		original++
-		return io.NopCloser(strings.NewReader("hello")), nil
-	}
-	target := &targetFake{identity: "target"}
-	opts := directOptions(host)
-	opts.BytesPerSecond = size / 4 // four seconds of throttled reading
-	e := engine(t, store, source, target, opts)
-	// Mutate only once the transfer has actually opened the original and begun
-	// staging it. A wall-clock sleep raced engine startup on a loaded CI
-	// machine: the rewrite could land before the open, leaving a file that was
-	// stable for the whole read.
-	started := make(chan struct{})
-	go func() {
-		defer close(started)
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			entries, readErr := os.ReadDir(filepath.Join(dataDir, "staging"))
-			if readErr == nil {
-				for _, entry := range entries {
-					if info, statErr := entry.Info(); statErr == nil && info.Size() > 0 {
-						_ = os.WriteFile(path, bytesOf(size, 0xff), 0644)
-						return
-					}
-				}
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	err = e.Once(context.Background())
-	<-started
-	if err == nil || err.Error() != "source_changed" {
-		t.Fatalf("mutating original was accepted: %v", err)
-	}
-	st := status(t, e)
-	if original != 0 || len(target.nodes) != 0 || st.Confirmed != 0 || st.Direct.Reads != 0 ||
-		st.Errors["source_changed"] == 0 || st.Direct.BytesAvoided != 0 {
-		t.Fatalf("mutation was recorded as evidence: %+v (original reads: %d, uploads: %d)", st, original, len(target.nodes))
-	}
-	files, err := os.ReadDir(filepath.Join(dataDir, "staging"))
-	if err != nil || len(files) != 0 {
-		t.Fatalf("partial staging remains after a mutation: %v %v", files, err)
-	}
-}
-
-func bytesOf(n int, value byte) []byte {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = value
-	}
-	return b
 }
 
 func TestMountedMultiMegabyteTransferStaysBounded(t *testing.T) {

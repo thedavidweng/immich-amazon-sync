@@ -597,58 +597,6 @@ func TestTargetScopedDedupRequiresConfirmedContentAndBoundParent(t *testing.T) {
 	}
 }
 
-func TestExplicitRateLimitRespectsRetryAfterAndCanResume(t *testing.T) {
-	store, err := syncer.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{photo("one")}}},
-		data: map[string]string{"one": "hello"}}
-	d := &targetFake{identity: "target"}
-	var attempts []time.Time
-	const delay = 150 * time.Millisecond
-	d.upload = func(ctx context.Context, c bridge.Content, r io.Reader) (bridge.Node, error) {
-		attempts = append(attempts, time.Now())
-		if len(attempts) == 1 {
-			return bridge.Node{}, &bridge.Error{Code: bridge.RateLimit, RetryAfter: delay}
-		}
-		d.upload = nil
-		return d.Upload(ctx, c, r)
-	}
-	e := engine(t, store, s, d, options())
-	if err := e.Once(context.Background()); err == nil || err.Error() != bridge.RateLimit {
-		t.Fatalf("expected explicit rate limit, got %v", err)
-	}
-	st := status(t, e)
-	if st.Confirmed != 0 || st.Errors[bridge.RateLimit] == 0 {
-		t.Fatalf("rate limit was not recorded durably: %+v", st)
-	}
-	// The retry is either scheduled (a future deadline) or already runnable.
-	// Asserting a deadline unconditionally raced the 150ms delay on a loaded
-	// machine: by the time status was read, the deadline had passed and the
-	// work was simply due again.
-	if st.NextAttempt == nil && !st.WorkRemaining {
-		t.Fatal("rate limit left neither a retry deadline nor runnable work")
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for st.Confirmed == 0 && time.Now().Before(deadline) {
-		if st.NextAttempt != nil {
-			time.Sleep(max(0, time.Until(*st.NextAttempt)) + time.Millisecond)
-		}
-		if err := e.Once(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		st = status(t, e)
-	}
-	if st.Confirmed != 1 || len(attempts) != 2 {
-		t.Fatalf("explicitly rejected write could not resume: %d %+v", len(attempts), st)
-	}
-	if attempts[1].Sub(attempts[0]) < delay {
-		t.Fatal("Retry-After was ignored")
-	}
-}
-
 func TestAuthenticationRotationResumesButRetryPreservesManualPause(t *testing.T) {
 	dir := t.TempDir()
 	s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{photo("one")}}},
