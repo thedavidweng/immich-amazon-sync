@@ -218,14 +218,6 @@ func TestMountedIdentityMismatchFailsClosed(t *testing.T) {
 	}
 }
 
-func bytesOf(n int, value byte) []byte {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = value
-	}
-	return b
-}
-
 func TestMountedMultiMegabyteTransferStaysBounded(t *testing.T) {
 	const size = 32 << 20
 	// Independently precomputed MD5 of 32 MiB of zero bytes.
