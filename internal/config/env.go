@@ -106,11 +106,13 @@ func applyEnvironmentOverrides(cfg *Config) error {
 	if value := os.Getenv("WEBHOOK_SECRET_FILE"); value != "" {
 		cfg.WebhookSecretFile = value
 	}
-	enabled, err := envBool("METRICS")
-	if err != nil {
-		return errors.New("metrics_invalid")
+	if os.Getenv("METRICS") != "" {
+		enabled, err := envBool("METRICS")
+		if err != nil {
+			return errors.New("metrics_invalid")
+		}
+		cfg.Metrics = enabled
 	}
-	cfg.Metrics = enabled
 	if value := os.Getenv("METRICS_TOKEN_FILE"); value != "" {
 		cfg.MetricsTokenFile = value
 	}
