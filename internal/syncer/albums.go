@@ -242,19 +242,19 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 }
 
 func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[string]bool) error {
-	rows, err := e.store.db.QueryContext(ctx, `SELECT node_id,state,owned FROM memberships
+	rows, err := e.store.db.QueryContext(ctx, `SELECT node_id,state,owned,error_code FROM memberships
 		WHERE account_id=? AND scope=? ORDER BY node_id`, e.opts.AccountID, j.scope)
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
 	type member struct {
-		id, state string
-		owned     bool
+		id, state, errorCode string
+		owned                bool
 	}
 	var members []member
 	for rows.Next() {
 		var m member
-		if err = rows.Scan(&m.id, &m.state, &m.owned); err != nil {
+		if err = rows.Scan(&m.id, &m.state, &m.owned, &m.errorCode); err != nil {
 			break
 		}
 		members = append(members, m)
@@ -312,7 +312,7 @@ func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[strin
 				return settleErr
 			}
 		}
-		if actual[m.id] != remove && m.state == state {
+		if actual[m.id] != remove && m.state == state && m.errorCode == "" {
 			continue
 		}
 		if _, err = e.store.db.ExecContext(ctx, `UPDATE memberships SET state=?,error_code=''
