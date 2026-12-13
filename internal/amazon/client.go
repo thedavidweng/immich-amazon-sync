@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thedavidweng/amazon-photos/pkg/aphotos"
@@ -13,7 +14,10 @@ import (
 )
 
 type Client struct {
-	sdk metadataSDK
+	sdk      metadataSDK
+	mu       sync.Mutex
+	rootNode *aphotos.Node
+	parents  map[string]bool
 }
 
 // Only metadata calls receive deadlines; the embedded SDK upload keeps its caller context.
@@ -131,10 +135,16 @@ func New(region, cookie string, concurrency int) (*Client, error) {
 		}
 		cookies[key] = item.Value
 	}
+	var transport http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		clone := base.Clone()
+		clone.MaxIdleConnsPerHost = 16
+		transport = clone
+	}
 	sdk, err := aphotos.NewClient(aphotos.Options{
 		Region: aphotos.Region(region), Cookies: cookies, DisableRetries: true,
 		MaxMetadataConcurrency: concurrency, MaxUploadConcurrency: concurrency,
-		HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		HTTPClient: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("credential_redirect_rejected")
 		}},
 	})
@@ -149,7 +159,7 @@ func NewWithClient(sdk *aphotos.Client) (*Client, error) {
 	if sdk == nil {
 		return nil, &bridge.Error{Code: bridge.Protocol}
 	}
-	return &Client{sdk: metadataSDK{sdk}}, nil
+	return &Client{sdk: metadataSDK{sdk}, parents: map[string]bool{}}, nil
 }
 
 // CaptureDateCapability is the capture-date write support proven by the pinned
@@ -161,10 +171,13 @@ func NewWithClient(sdk *aphotos.Client) (*Client, error) {
 const CaptureDateCapability = bridge.MetadataNotSupported
 
 func (c *Client) Probe(ctx context.Context) (bridge.Capabilities, error) {
-	root, err := c.root(ctx)
+	root, err := c.fetchRoot(ctx)
 	if err != nil {
 		return bridge.Capabilities{}, err
 	}
+	c.mu.Lock()
+	c.rootNode = root
+	c.mu.Unlock()
 	rc := c.sdk.RegionConfig()
 	return bridge.Capabilities{Region: string(rc.Region), Evidence: string(rc.Evidence), Identity: root.ID,
 		CaptureDate: CaptureDateCapability}, nil
@@ -191,6 +204,25 @@ func (c *Client) Usage(ctx context.Context) (bridge.Usage, error) {
 }
 
 func (c *Client) root(ctx context.Context) (*aphotos.Node, error) {
+	c.mu.Lock()
+	cached := c.rootNode
+	c.mu.Unlock()
+	if cached != nil {
+		node := *cached
+		return &node, nil
+	}
+	node, err := c.fetchRoot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.rootNode = node
+	c.mu.Unlock()
+	copy := *node
+	return &copy, nil
+}
+
+func (c *Client) fetchRoot(ctx context.Context) (*aphotos.Node, error) {
 	node, err := c.sdk.GetRoot(ctx)
 	if err != nil {
 		return nil, classify(err)

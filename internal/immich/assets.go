@@ -55,7 +55,7 @@ func (c *Client) Album(ctx context.Context, id string) (bridge.Album, error) {
 	if !uuid.MatchString(id) {
 		return bridge.Album{}, &bridge.Error{Code: bridge.Protocol}
 	}
-	version, err := c.Version(ctx)
+	version, err := c.cachedVersion(ctx)
 	if err != nil {
 		return bridge.Album{}, err
 	}
@@ -204,7 +204,7 @@ func (c *Client) Assets(ctx context.Context, scope bridge.Scope, cursor string) 
 		(scope.AssetID != "" && !uuid.MatchString(scope.AssetID)) {
 		return bridge.Page{}, &bridge.Error{Code: bridge.Protocol}
 	}
-	version, err := c.Version(ctx)
+	version, err := c.cachedVersion(ctx)
 	if err != nil {
 		return bridge.Page{}, err
 	}

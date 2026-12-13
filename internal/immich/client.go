@@ -14,15 +14,18 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
 )
 
 type Client struct {
-	base   string
-	apiKey string
-	http   *http.Client
+	base    string
+	apiKey  string
+	http    *http.Client
+	mu      sync.Mutex
+	version string
 }
 
 func New(baseURL, apiKey string) (*Client, error) {
@@ -43,9 +46,15 @@ func New(baseURL, apiKey string) (*Client, error) {
 	if !strings.HasSuffix(base, "/api") {
 		base += "/api"
 	}
+	var transport http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		clone := base.Clone()
+		clone.MaxIdleConnsPerHost = 16
+		transport = clone
+	}
 	return &Client{
 		base: base, apiKey: apiKey,
-		http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
 	}, nil
@@ -74,6 +83,20 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 		return "", &bridge.Error{Code: bridge.Protocol}
 	}
 	return fmt.Sprintf("%d.%d.%d", *v.Major, *v.Minor, *v.Patch), nil
+}
+
+func (c *Client) cachedVersion(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.version != "" {
+		return c.version, nil
+	}
+	version, err := c.Version(ctx)
+	if err != nil {
+		return "", err
+	}
+	c.version = version
+	return version, nil
 }
 
 func (c *Client) request(ctx context.Context, method, path string, payload any) (*http.Response, error) {
