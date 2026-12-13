@@ -465,9 +465,9 @@ func (s *Service) cycle(ctx context.Context, cfg config.Config, account config.A
 	result := AccountResult{Account: AccountHash(account.ID)}
 	manual := false
 	if local, localErr := newLocalEngine(s.store, cfg, account, state, s.log); localErr == nil {
-		if status, statusErr := local.Status(ctx); statusErr == nil {
+		if status, statusErr := local.Status(ctx); statusErr == nil && status.PauseReason == "manual" {
 			result.Status = status
-			manual = status.PauseReason == "manual"
+			manual = true
 		}
 	}
 	var engine *syncer.Engine
