@@ -27,13 +27,27 @@ func (c *Client) destination(ctx context.Context, parent string) (*aphotos.Node,
 		parent = root.ID
 	}
 	if parent != root.ID {
-		n, err := c.sdk.GetNode(ctx, parent)
-		if err != nil {
-			return nil, "", classify(err)
-		}
-		if n.ID != parent || n.Kind != aphotos.NodeKindFolder || n.Status != aphotos.NodeStatusAvailable ||
-			root.OwnerID == "" || n.OwnerID != root.OwnerID {
-			return nil, "", &bridge.Error{Code: bridge.Unconfirmed}
+		c.mu.Lock()
+		verified := c.parents[parent]
+		c.mu.Unlock()
+		if !verified {
+			n, err := c.sdk.GetNode(ctx, parent)
+			if err != nil {
+				c.mu.Lock()
+				delete(c.parents, parent)
+				c.mu.Unlock()
+				return nil, "", classify(err)
+			}
+			if n.ID != parent || n.Kind != aphotos.NodeKindFolder || n.Status != aphotos.NodeStatusAvailable ||
+				root.OwnerID == "" || n.OwnerID != root.OwnerID {
+				c.mu.Lock()
+				delete(c.parents, parent)
+				c.mu.Unlock()
+				return nil, "", &bridge.Error{Code: bridge.Unconfirmed}
+			}
+			c.mu.Lock()
+			c.parents[parent] = true
+			c.mu.Unlock()
 		}
 	}
 	return root, parent, nil
