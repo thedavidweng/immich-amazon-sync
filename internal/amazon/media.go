@@ -53,6 +53,15 @@ func (c *Client) destination(ctx context.Context, parent string) (*aphotos.Node,
 	return root, parent, nil
 }
 
+func (c *Client) invalidateParent(parent string) {
+	if parent == "" {
+		return
+	}
+	c.mu.Lock()
+	delete(c.parents, parent)
+	c.mu.Unlock()
+}
+
 // remoteNode reads one node through the SDK with the metadata deadline and
 // without inferring anything about its placement.
 func (c *Client) remoteNode(ctx context.Context, id string) (*aphotos.Node, error) {
@@ -176,7 +185,7 @@ func uniquePage(page *aphotos.Page[aphotos.Node]) bool {
 
 // Find is the strict target-scoped lookup. Its result may only describe nodes
 // already at the requested parent.
-func (c *Client) Find(ctx context.Context, content bridge.Content) ([]bridge.Node, error) {
+func (c *Client) Find(ctx context.Context, content bridge.Content) (nodes []bridge.Node, err error) {
 	if !validMD5(content.MD5) || content.Size < 0 {
 		return nil, &bridge.Error{Code: bridge.Protocol}
 	}
@@ -184,6 +193,11 @@ func (c *Client) Find(ctx context.Context, content bridge.Content) ([]bridge.Nod
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			c.invalidateParent(parent)
+		}
+	}()
 	page, err := c.sdk.QueryNodes(ctx, aphotos.NodeQueryOptions{
 		Filter: aphotos.NewFilter().Kind(aphotos.NodeKindFile).Status(aphotos.NodeStatusAvailable).
 			MD5(content.MD5).ParentID(parent),
@@ -201,7 +215,7 @@ func (c *Client) Find(ctx context.Context, content bridge.Content) ([]bridge.Nod
 		// The bridge represents the authenticated root as an empty parent.
 		target = ""
 	}
-	nodes := make([]bridge.Node, 0, len(page.Items))
+	nodes = make([]bridge.Node, 0, len(page.Items))
 	for i := range page.Items {
 		if !slices.Contains(page.Items[i].Parents, parent) {
 			return nil, &bridge.Error{Code: bridge.Unconfirmed}
@@ -223,14 +237,19 @@ func (c *Client) Find(ctx context.Context, content bridge.Content) ([]bridge.Nod
 // means the complete enumeration proved that no candidate exists. A single
 // AVAILABLE, owned node is re-read and its placement verified; multiple
 // matches and incomplete pagination remain unconfirmed.
-func (c *Client) FindExisting(ctx context.Context, content bridge.Content) (bridge.Node, error) {
+func (c *Client) FindExisting(ctx context.Context, content bridge.Content) (node bridge.Node, err error) {
 	if !validMD5(content.MD5) || content.Size < 0 {
 		return bridge.Node{}, &bridge.Error{Code: bridge.Protocol}
 	}
-	root, _, err := c.destination(ctx, content.ParentID)
+	root, parent, err := c.destination(ctx, content.ParentID)
 	if err != nil {
 		return bridge.Node{}, err
 	}
+	defer func() {
+		if err != nil {
+			c.invalidateParent(parent)
+		}
+	}()
 	page, err := c.sdk.QueryNodes(ctx, aphotos.NodeQueryOptions{
 		Filter: aphotos.NewFilter().Kind(aphotos.NodeKindFile).Status(aphotos.NodeStatusAvailable).
 			MD5(content.MD5),
@@ -254,17 +273,17 @@ func (c *Client) FindExisting(ctx context.Context, content bridge.Content) (brid
 	if err != nil {
 		return bridge.Node{}, err
 	}
-	node, err := c.verifiedNode(ctx, n, root, content.ParentID)
+	verified, err := c.verifiedNode(ctx, n, root, content.ParentID)
 	if err != nil {
 		return bridge.Node{}, err
 	}
-	if node.ID != id || node.Size != content.Size || !strings.EqualFold(node.MD5, content.MD5) {
+	if verified.ID != id || verified.Size != content.Size || !strings.EqualFold(verified.MD5, content.MD5) {
 		return bridge.Node{}, &bridge.Error{Code: bridge.Unconfirmed}
 	}
-	return node, nil
+	return verified, nil
 }
 
-func (c *Client) Upload(ctx context.Context, content bridge.Content, body io.Reader) (bridge.Node, error) {
+func (c *Client) Upload(ctx context.Context, content bridge.Content, body io.Reader) (node bridge.Node, err error) {
 	if !validMD5(content.MD5) || content.Size < 0 || body == nil ||
 		strings.TrimSpace(content.Name) == "" || content.Name == "." || content.Name == ".." ||
 		strings.ContainsAny(content.Name, "/\\\r\n") {
@@ -274,6 +293,11 @@ func (c *Client) Upload(ctx context.Context, content bridge.Content, body io.Rea
 	if err != nil {
 		return bridge.Node{}, err
 	}
+	defer func() {
+		if err != nil {
+			c.invalidateParent(parent)
+		}
+	}()
 	result, err := c.sdk.Upload(ctx, aphotos.UploadRequest{
 		Name: content.Name, ParentNodeID: parent, Body: body, Size: content.Size,
 		ContentType: content.MIME, ConflictPolicy: aphotos.ConflictFail,
@@ -293,15 +317,15 @@ func (c *Client) Upload(ctx context.Context, content bridge.Content, body io.Rea
 	if parent == root.ID {
 		target = ""
 	}
-	node, err := c.verifiedNode(ctx, remote, root, target)
+	verified, err := c.verifiedNode(ctx, remote, root, target)
 	if err != nil {
 		return bridge.Node{}, unconfirmed(err)
 	}
-	if node.ID != result.NodeID || node.Size != content.Size ||
-		!strings.EqualFold(node.MD5, content.MD5) || node.ParentID != target || node.AlbumOnly {
+	if verified.ID != result.NodeID || verified.Size != content.Size ||
+		!strings.EqualFold(verified.MD5, content.MD5) || verified.ParentID != target || verified.AlbumOnly {
 		return bridge.Node{}, &bridge.Error{Code: bridge.Unconfirmed}
 	}
-	return node, nil
+	return verified, nil
 }
 
 // GetNode re-reads one known node against the root target and verifies its
