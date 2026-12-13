@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"os"
 	"path/filepath"
@@ -58,6 +59,11 @@ var errWindowClosed = errors.New("transfer_window_closed")
 // errStagingBusy marks an original that fits the empty staging budget but lost
 // the space to sibling transfers. It is retried next run without spending an attempt.
 var errStagingBusy = errors.New("staging_busy")
+
+var copyBuffers = sync.Pool{New: func() any {
+	buf := make([]byte, 32<<10)
+	return &buf
+}}
 
 func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 	var selectMu sync.Mutex
@@ -137,14 +143,15 @@ func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, 
 		if err = rows.Scan(&j.id, &metadata, &j.state, &j.stage, &j.md5, &j.sha1, &j.size, &j.node, &j.attempts); err != nil {
 			break
 		}
+		if attempted[j.id] {
+			continue
+		}
 		if err = json.Unmarshal([]byte(metadata), &j.asset); err != nil {
 			break
 		}
-		if !attempted[j.id] {
-			attempted[j.id] = true
-			selected = &j
-			break
-		}
+		attempted[j.id] = true
+		selected = &j
+		break
 	}
 	err = errors.Join(err, rows.Err(), rows.Close())
 	if err != nil {
@@ -325,7 +332,9 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 	defer f.Close()
 	digest := md5.New()
 	checksum := sha1.New()
-	n, err := io.CopyBuffer(io.MultiWriter(digest, checksum), f, make([]byte, 32<<10))
+	buf := copyBuffers.Get().(*[]byte)
+	n, err := io.CopyBuffer(io.MultiWriter(digest, checksum), f, *buf)
+	copyBuffers.Put(buf)
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
@@ -384,7 +393,7 @@ func anonymousID(id string) string {
 }
 
 func (e *Engine) logJob(ctx context.Context, j *job, started time.Time, result error) {
-	if e.opts.Logger == nil {
+	if e.opts.Logger == nil || !e.opts.Logger.Enabled(ctx, slog.LevelInfo) {
 		return
 	}
 	scope := ""
@@ -624,8 +633,10 @@ func (e *Engine) stage(ctx context.Context, j *job) (result error) {
 	}
 	defer original.Close()
 	m, s := md5.New(), sha1.New()
+	buf := copyBuffers.Get().(*[]byte)
 	n, err := io.CopyBuffer(io.MultiWriter(&quotaWriter{e: e, file: f}, m, s),
-		&rateReader{e: e, ctx: ctx, reader: original}, make([]byte, 32<<10))
+		&rateReader{e: e, ctx: ctx, reader: original}, *buf)
+	copyBuffers.Put(buf)
 	if err != nil {
 		return err
 	}

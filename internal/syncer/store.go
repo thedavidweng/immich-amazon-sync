@@ -129,7 +129,7 @@ func Open(dataDir string) (*Store, error) {
 	if err == nil {
 		s.db.SetMaxOpenConns(1)
 		_, err = s.db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
-			PRAGMA synchronous=FULL;`)
+			PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;`)
 	}
 	if err == nil {
 		err = s.migrate()
@@ -137,7 +137,11 @@ func Open(dataDir string) (*Store, error) {
 	if err == nil {
 		_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS asset_state_errors ON assets(account_id,state,error_code);
 			CREATE INDEX IF NOT EXISTS scope_assets_asset ON scope_assets(account_id,asset_id);
-			CREATE INDEX IF NOT EXISTS signals_asset ON signals(account_id,asset_id)`)
+			CREATE INDEX IF NOT EXISTS signals_asset ON signals(account_id,asset_id);
+			CREATE INDEX IF NOT EXISTS assets_md5_size ON assets(account_id,md5,size);
+			CREATE INDEX IF NOT EXISTS assets_node_state ON assets(account_id,node_id,state);
+			CREATE INDEX IF NOT EXISTS assets_exclusion ON assets(account_id,state,exclusion);
+			CREATE INDEX IF NOT EXISTS live_pairs_companion ON live_pairs(account_id,companion_id)`)
 	}
 	if err == nil {
 		_, err = s.db.Exec("UPDATE assets SET state='unconfirmed',error_code='upload_unconfirmed' WHERE state='running'")
@@ -174,7 +178,8 @@ func OpenReadOnly(dataDir string) (*Store, error) {
 	s.db, err = sql.Open("sqlite", dsn)
 	if err == nil {
 		s.db.SetMaxOpenConns(1)
-		_, err = s.db.Exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=5000;`)
+		_, err = s.db.Exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=5000;
+			PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;`)
 	}
 	var version int
 	if err == nil {

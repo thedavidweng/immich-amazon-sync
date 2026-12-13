@@ -25,8 +25,9 @@ func TestEligibilityProbesUseAssetIndexes(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, table := range []string{"scope_assets", "signals"} {
-		rows, err := db.Query(`EXPLAIN QUERY PLAN SELECT 1 FROM ` + table + ` WHERE account_id='a' AND asset_id='x'`)
+	explain := func(query string) string {
+		t.Helper()
+		rows, err := db.Query(`EXPLAIN QUERY PLAN ` + query)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -39,9 +40,25 @@ func TestEligibilityProbesUseAssetIndexes(t *testing.T) {
 			}
 			plan.WriteString(detail)
 		}
-		rows.Close()
-		if !strings.Contains(plan.String(), "asset_id=?") {
-			t.Errorf("%s asset probe is not indexed: %s", table, plan.String())
+		if err = rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return plan.String()
+	}
+	for _, table := range []string{"scope_assets", "signals"} {
+		plan := explain(`SELECT 1 FROM ` + table + ` WHERE account_id='a' AND asset_id='x'`)
+		if !strings.Contains(plan, "asset_id=?") {
+			t.Errorf("%s asset probe is not indexed: %s", table, plan)
+		}
+	}
+	for query, index := range map[string]string{
+		`SELECT node_id FROM assets WHERE account_id='a' AND md5='m' AND size=1`:                                    "assets_md5_size",
+		`SELECT 1 FROM assets WHERE account_id='a' AND node_id='n' AND state IN ('confirmed','existing')`:           "assets_node_state",
+		`SELECT exclusion FROM assets WHERE account_id='a' AND state='skipped' AND exclusion='media_type_excluded'`: "assets_exclusion",
+		`SELECT 1 FROM live_pairs WHERE account_id='a' AND companion_id='c'`:                                        "live_pairs_companion",
+	} {
+		if plan := explain(query); !strings.Contains(plan, index) {
+			t.Errorf("query does not use %s: %s", index, plan)
 		}
 	}
 }

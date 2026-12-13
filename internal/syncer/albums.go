@@ -182,6 +182,10 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
+	desiredSet := make(map[string]bool, len(desired))
+	for _, id := range desired {
+		desiredSet[id] = true
+	}
 	var removed []string
 	planned := 0
 	for rows.Next() {
@@ -189,7 +193,7 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 		if err = rows.Scan(&id); err != nil {
 			break
 		}
-		if j.complete && !slices.Contains(desired, id) {
+		if j.complete && !desiredSet[id] {
 			removed = append(removed, id)
 			if actual[id] {
 				planned++
@@ -204,9 +208,21 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 		planned > min(500, max(1, j.baseline/10))) {
 		return errors.New("membership_guard")
 	}
+	removeStmt, err := tx.PrepareContext(ctx, `UPDATE memberships SET state=CASE WHEN state='unconfirmed_remove' THEN state ELSE 'remove' END
+		WHERE account_id=? AND scope=? AND node_id=?`)
+	if err != nil {
+		return errors.New("storage_unavailable")
+	}
+	defer removeStmt.Close()
+	insertStmt, err := tx.PrepareContext(ctx, `INSERT INTO memberships(account_id,scope,node_id,state) VALUES(?,?,?,?)
+		ON CONFLICT(account_id,scope,node_id) DO UPDATE SET state=CASE
+		WHEN memberships.state IN ('remove','unconfirmed_remove','absent') THEN excluded.state ELSE memberships.state END`)
+	if err != nil {
+		return errors.New("storage_unavailable")
+	}
+	defer insertStmt.Close()
 	for _, id := range removed {
-		if _, err = tx.ExecContext(ctx, `UPDATE memberships SET state=CASE WHEN state='unconfirmed_remove' THEN state ELSE 'remove' END
-			WHERE account_id=? AND scope=? AND node_id=?`, e.opts.AccountID, j.scope, id); err != nil {
+		if _, err = removeStmt.ExecContext(ctx, e.opts.AccountID, j.scope, id); err != nil {
 			return errors.New("storage_unavailable")
 		}
 	}
@@ -215,11 +231,7 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 		if actual[id] {
 			state = "present"
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO memberships(account_id,scope,node_id,state) VALUES(?,?,?,?)
-			ON CONFLICT(account_id,scope,node_id) DO UPDATE SET state=CASE
-			WHEN memberships.state IN ('remove','unconfirmed_remove','absent') THEN excluded.state ELSE memberships.state END`,
-			e.opts.AccountID, j.scope, id, state)
-		if err != nil {
+		if _, err = insertStmt.ExecContext(ctx, e.opts.AccountID, j.scope, id, state); err != nil {
 			return errors.New("storage_unavailable")
 		}
 	}
@@ -230,19 +242,19 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 }
 
 func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[string]bool) error {
-	rows, err := e.store.db.QueryContext(ctx, `SELECT node_id,state,owned FROM memberships
+	rows, err := e.store.db.QueryContext(ctx, `SELECT node_id,state,owned,error_code FROM memberships
 		WHERE account_id=? AND scope=? ORDER BY node_id`, e.opts.AccountID, j.scope)
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
 	type member struct {
-		id, state string
-		owned     bool
+		id, state, errorCode string
+		owned                bool
 	}
 	var members []member
 	for rows.Next() {
 		var m member
-		if err = rows.Scan(&m.id, &m.state, &m.owned); err != nil {
+		if err = rows.Scan(&m.id, &m.state, &m.owned, &m.errorCode); err != nil {
 			break
 		}
 		members = append(members, m)
@@ -299,6 +311,9 @@ func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[strin
 				}
 				return settleErr
 			}
+		}
+		if actual[m.id] != remove && m.state == state && m.errorCode == "" {
+			continue
 		}
 		if _, err = e.store.db.ExecContext(ctx, `UPDATE memberships SET state=?,error_code=''
 			WHERE account_id=? AND scope=? AND node_id=?`, state, e.opts.AccountID, j.scope, m.id); err != nil {
