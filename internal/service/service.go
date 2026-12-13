@@ -463,7 +463,21 @@ func newLocalEngine(store *syncer.Store, cfg config.Config, account config.Accou
 func (s *Service) cycle(ctx context.Context, cfg config.Config, account config.Account, state *accountState, mode string) (AccountResult, error) {
 	started := time.Now()
 	result := AccountResult{Account: AccountHash(account.ID)}
-	engine, digest, err := newEngine(ctx, s.store, cfg, account, state, s.log)
+	manual := false
+	if local, localErr := newLocalEngine(s.store, cfg, account, state, s.log); localErr == nil {
+		if status, statusErr := local.Status(ctx); statusErr == nil {
+			result.Status = status
+			manual = status.PauseReason == "manual"
+		}
+	}
+	var engine *syncer.Engine
+	var digest [32]byte
+	var err error
+	if manual {
+		err = errors.New("account_paused")
+	} else {
+		engine, digest, err = newEngine(ctx, s.store, cfg, account, state, s.log)
+	}
 	if err == nil {
 		result.Status, err = engine.Status(ctx)
 	}

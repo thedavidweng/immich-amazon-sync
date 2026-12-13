@@ -64,6 +64,13 @@ func TestLocalLedgerOperationsNeverContactRemotes(t *testing.T) {
 	if err != nil || len(plans) != 1 {
 		t.Fatalf("DeletionPlan: %+v %v", plans, err)
 	}
+	if err := runtime.Pause(t.Context(), cfg.Accounts[0].ID, true); err != nil {
+		t.Fatal(err)
+	}
+	cycles, err := runtime.Once(t.Context(), "")
+	if err == nil || len(cycles.Accounts) != 1 || cycles.Accounts[0].Code != "account_paused" {
+		t.Fatalf("paused cycle: %+v %v", cycles, err)
+	}
 }
 
 func BenchmarkStatusReport(b *testing.B) {
