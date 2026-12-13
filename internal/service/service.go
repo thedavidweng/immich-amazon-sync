@@ -358,6 +358,28 @@ func Accounts(cfg config.Config, id string) ([]config.Account, error) {
 	return matches, nil
 }
 
+func engineOptions(cfg config.Config, account config.Account, state *accountState, logger *slog.Logger, parent string) syncer.Options {
+	return syncer.Options{
+		AccountID: account.ID, ParentID: parent, AlbumIDs: account.AlbumIDs, Library: account.Library,
+		Filters: account.Policy(), AlbumSyncMode: account.AlbumMode(),
+		LivePhotoMode:            account.PairMode(),
+		Deletions:                account.Deletions,
+		Favorites:                account.Favorites,
+		FavoriteTakeover:         account.FavoritesTakeover,
+		DirectRoots:              account.Roots(),
+		VideoUsageThresholdBytes: account.VideoUsageThresholdBytes,
+		HoldVideosAtThreshold:    account.HoldVideosAtThreshold,
+		Workers:                  cfg.Workers,
+		MaxStagingBytes:          cfg.MaxStagingBytes,
+		MaxStagingFiles:          cfg.MaxStagingFiles, BytesPerSecond: cfg.BytesPerSecond,
+		CaptureDate:   amazon.CaptureDateCapability,
+		Window:        state.window,
+		MaxAttempts:   account.RetryMaxAttempts(),
+		RetryMaxDelay: account.RetryMaxDelay(),
+		Logger:        logger,
+	}
+}
+
 func newEngine(ctx context.Context, store *syncer.Store, cfg config.Config, account config.Account, state *accountState, logger *slog.Logger) (*syncer.Engine, [32]byte, error) {
 	secrets, err := account.Secrets()
 	if err != nil {
@@ -378,27 +400,64 @@ func newEngine(ctx context.Context, store *syncer.Store, cfg config.Config, acco
 			return nil, [32]byte{}, err
 		}
 	}
-	engine, err := syncer.New(store, source, target, syncer.Options{
-		AccountID: account.ID, ParentID: parent, AlbumIDs: account.AlbumIDs, Library: account.Library,
-		Filters: account.Policy(), AlbumSyncMode: account.AlbumMode(),
-		LivePhotoMode:            account.PairMode(),
-		Deletions:                account.Deletions,
-		Favorites:                account.Favorites,
-		FavoriteTakeover:         account.FavoritesTakeover,
-		DirectRoots:              account.Roots(),
-		VideoUsageThresholdBytes: account.VideoUsageThresholdBytes,
-		HoldVideosAtThreshold:    account.HoldVideosAtThreshold,
-		Workers:                  cfg.Workers,
-		MaxStagingBytes:          cfg.MaxStagingBytes,
-		MaxStagingFiles:          cfg.MaxStagingFiles, BytesPerSecond: cfg.BytesPerSecond,
-		CaptureDate:   amazon.CaptureDateCapability,
-		Window:        state.window,
-		MaxAttempts:   account.RetryMaxAttempts(),
-		RetryMaxDelay: account.RetryMaxDelay(),
-		Logger:        logger,
-	})
+	engine, err := syncer.New(store, source, target, engineOptions(cfg, account, state, logger, parent))
 	digest := sha256.Sum256([]byte(secrets.APIKey + "\x00" + secrets.Cookie))
 	return engine, digest, err
+}
+
+var errLocalRemote = errors.New("remote_unavailable")
+
+type localStub struct{}
+
+func (localStub) Identity(context.Context) (string, error)       { return "", errLocalRemote }
+func (localStub) Version(context.Context) (string, error)        { return "", errLocalRemote }
+func (localStub) Albums(context.Context) ([]bridge.Album, error) { return nil, errLocalRemote }
+func (localStub) Album(context.Context, string) (bridge.Album, error) {
+	return bridge.Album{}, errLocalRemote
+}
+func (localStub) Assets(context.Context, bridge.Scope, string) (bridge.Page, error) {
+	return bridge.Page{}, errLocalRemote
+}
+func (localStub) Asset(context.Context, string) (bridge.Asset, error) {
+	return bridge.Asset{}, errLocalRemote
+}
+func (localStub) Original(context.Context, string) (io.ReadCloser, error) { return nil, errLocalRemote }
+func (localStub) Probe(context.Context) (bridge.Capabilities, error) {
+	return bridge.Capabilities{}, errLocalRemote
+}
+func (localStub) Find(context.Context, bridge.Content) ([]bridge.Node, error) {
+	return nil, errLocalRemote
+}
+func (localStub) FindExisting(context.Context, bridge.Content) (bridge.Node, error) {
+	return bridge.Node{}, errLocalRemote
+}
+func (localStub) Upload(context.Context, bridge.Content, io.Reader) (bridge.Node, error) {
+	return bridge.Node{}, errLocalRemote
+}
+func (localStub) GetNode(context.Context, string) (bridge.Node, error) {
+	return bridge.Node{}, errLocalRemote
+}
+func (localStub) Trash(context.Context, bridge.Content, string) error { return errLocalRemote }
+func (localStub) ReadFavorite(context.Context, bridge.Content, string) (bool, error) {
+	return false, errLocalRemote
+}
+func (localStub) SetFavorite(context.Context, bridge.Content, string, bool) error {
+	return errLocalRemote
+}
+func (localStub) CreateAlbum(context.Context, string) (string, error) { return "", errLocalRemote }
+func (localStub) RenameAlbum(context.Context, string, string) error   { return errLocalRemote }
+func (localStub) AlbumMembers(context.Context, string) ([]string, error) {
+	return nil, errLocalRemote
+}
+func (localStub) AddMembers(context.Context, string, []string) error    { return errLocalRemote }
+func (localStub) RemoveMembers(context.Context, string, []string) error { return errLocalRemote }
+func (localStub) Usage(context.Context) (bridge.Usage, error) {
+	return bridge.Usage{}, errLocalRemote
+}
+
+func newLocalEngine(store *syncer.Store, cfg config.Config, account config.Account, state *accountState, logger *slog.Logger) (*syncer.Engine, error) {
+	stub := localStub{}
+	return syncer.New(store, stub, stub, engineOptions(cfg, account, state, logger, ""))
 }
 
 func (s *Service) cycle(ctx context.Context, cfg config.Config, account config.Account, state *accountState, mode string) (AccountResult, error) {
@@ -439,8 +498,10 @@ func (s *Service) cycle(ctx context.Context, cfg config.Config, account config.A
 	// A manual pause also pauses the optional write capability; auth pauses do
 	// not, because the workflow credential is independent.
 	if ctx.Err() == nil && result.Status.PauseReason != "manual" {
+		before, beforeErr := s.store.WorkflowRecord(ctx, account.ID)
 		s.reconcileWorkflow(ctx, account)
-		if engine != nil {
+		after, afterErr := s.store.WorkflowRecord(ctx, account.ID)
+		if engine != nil && (beforeErr != nil || afterErr != nil || before != after) {
 			if status, statusErr := engine.Status(ctx); statusErr == nil {
 				result.Status = status
 			}
@@ -509,8 +570,7 @@ func (s *Service) engine(ctx context.Context, id string) (*syncer.Engine, error)
 	if id == "" || len(accounts) != 1 {
 		return nil, errors.New("account_required")
 	}
-	engine, _, err := newEngine(ctx, s.store, cfg, accounts[0], s.accountState(accounts[0].ID), s.log)
-	return engine, err
+	return newLocalEngine(s.store, cfg, accounts[0], s.accountState(accounts[0].ID), s.log)
 }
 
 // accountState returns the shared scheduling state for one configured account.
@@ -558,7 +618,7 @@ func (s *Service) DeletionPlan(ctx context.Context, id string) ([]DeletionReport
 	var jobs sync.WaitGroup
 	for i, account := range accounts {
 		jobs.Go(func() {
-			engine, _, err := newEngine(ctx, s.store, cfg, account, s.accountState(account.ID), s.log)
+			engine, err := newLocalEngine(s.store, cfg, account, s.accountState(account.ID), s.log)
 			if err != nil {
 				reports[i] = DeletionReport{Account: AccountHash(account.ID)}
 				errs[i] = err
