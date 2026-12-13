@@ -186,6 +186,18 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	seenStmt, err := tx.PrepareContext(ctx, `SELECT count(*) FROM scope_assets
+		WHERE account_id=? AND scope=? AND asset_id=? AND generation=?`)
+	if err != nil {
+		return false, err
+	}
+	defer seenStmt.Close()
+	scopeStmt, err := tx.PrepareContext(ctx, `INSERT INTO scope_assets(account_id,scope,asset_id,generation) VALUES(?,?,?,?)
+		ON CONFLICT(account_id,scope,asset_id) DO UPDATE SET generation=excluded.generation`)
+	if err != nil {
+		return false, err
+	}
+	defer scopeStmt.Close()
 	shifted := false
 	for _, a := range p.Assets {
 		if a.ID == "" || a.Name == "" || a.Size < -1 {
@@ -193,9 +205,7 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 			return false, e.scanError(ctx, r, errors.New(bridge.Protocol))
 		}
 		var seen int
-		err = tx.QueryRowContext(ctx, `SELECT count(*) FROM scope_assets
-			WHERE account_id=? AND scope=? AND asset_id=? AND generation=?`,
-			e.opts.AccountID, r.scope, a.ID, r.generation).Scan(&seen)
+		err = seenStmt.QueryRowContext(ctx, e.opts.AccountID, r.scope, a.ID, r.generation).Scan(&seen)
 		if err != nil {
 			return false, err
 		}
@@ -207,10 +217,7 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 		if err = e.discover(ctx, tx, a, string(metadata)); err != nil {
 			return false, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO scope_assets(account_id,scope,asset_id,generation) VALUES(?,?,?,?)
-			ON CONFLICT(account_id,scope,asset_id) DO UPDATE SET generation=excluded.generation`,
-			e.opts.AccountID, r.scope, a.ID, r.generation)
-		if err != nil {
+		if _, err = scopeStmt.ExecContext(ctx, e.opts.AccountID, r.scope, a.ID, r.generation); err != nil {
 			return false, err
 		}
 	}
@@ -265,9 +272,9 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 }
 
 func (e *Engine) discover(ctx context.Context, tx *sql.Tx, a bridge.Asset, metadata string) error {
-	var oldMetadata, digest, checksum, node, state, prior, code, stage string
+	var oldMetadata, digest, checksum, node, state, prior, code, stage, oldExclusion string
 	var size int64
-	var attempts int
+	var attempts, oldFavorite int
 	favorite := -1
 	if a.Favorite != nil {
 		favorite = 0
@@ -275,8 +282,9 @@ func (e *Engine) discover(ctx context.Context, tx *sql.Tx, a bridge.Asset, metad
 			favorite = 1
 		}
 	}
-	err := tx.QueryRowContext(ctx, "SELECT metadata,md5,sha1,size,state,node_id,prior_state,error_code,attempts,stage_name FROM assets WHERE account_id=? AND id=?",
-		e.opts.AccountID, a.ID).Scan(&oldMetadata, &digest, &checksum, &size, &state, &node, &prior, &code, &attempts, &stage)
+	err := tx.QueryRowContext(ctx, `SELECT metadata,md5,sha1,size,state,node_id,prior_state,error_code,attempts,stage_name,exclusion,favorite
+		FROM assets WHERE account_id=? AND id=?`,
+		e.opts.AccountID, a.ID).Scan(&oldMetadata, &digest, &checksum, &size, &state, &node, &prior, &code, &attempts, &stage, &oldExclusion, &oldFavorite)
 	// An opted-in source trash retires the relationship instead of reporting it
 	// incomplete; with propagation off the pair stays untouched.
 	retire := e.opts.Deletions && a.ExcludedReason == "trashed"
@@ -327,13 +335,16 @@ func (e *Engine) discover(ctx context.Context, tx *sql.Tx, a bridge.Asset, metad
 			state = prior
 		}
 	}
-	var old bridge.Asset
-	if err := json.Unmarshal([]byte(oldMetadata), &old); err != nil {
-		return err
-	}
+	metadataSame := metadata == oldMetadata
 	changed := digest != "" && ((a.SHA1 != "" && checksum != a.SHA1) ||
-		(a.Size >= 0 && a.Size != size) ||
-		(a.SHA1 == "" && !old.FileModifiedAt.Equal(a.FileModifiedAt)))
+		(a.Size >= 0 && a.Size != size))
+	if digest != "" && a.SHA1 == "" && !metadataSame {
+		var old bridge.Asset
+		if err := json.Unmarshal([]byte(oldMetadata), &old); err != nil {
+			return err
+		}
+		changed = changed || !old.FileModifiedAt.Equal(a.FileModifiedAt)
+	}
 	safeSkip := a.ExcludedReason != "" && state != "confirmed" && state != "existing" &&
 		state != "running" && state != "unconfirmed" && state != "delete_pending" && state != "deleted"
 	if changed && !safeSkip {
@@ -350,7 +361,7 @@ func (e *Engine) discover(ctx context.Context, tx *sql.Tx, a bridge.Asset, metad
 	metadataChanged := false
 	if !protected {
 		exclusion = e.exclusion(a, companion)
-		metadataChanged = metadata != oldMetadata && digest == ""
+		metadataChanged = !metadataSame && digest == ""
 		switch {
 		case exclusion != "":
 			// A staged original is released by transfer's skip path, which owns
@@ -369,11 +380,13 @@ func (e *Engine) discover(ctx context.Context, tx *sql.Tx, a bridge.Asset, metad
 	if reset {
 		code, attempts = "", 0
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE assets SET metadata=?,favorite=?,state=?,exclusion=?,error_code=?,attempts=?,
-		next_at=CASE WHEN ? THEN 0 ELSE next_at END WHERE account_id=? AND id=?`,
-		metadata, favorite, target, exclusion, code, attempts, reset, e.opts.AccountID, a.ID)
-	if err != nil {
-		return err
+	if !metadataSame || favorite != oldFavorite || target != state || exclusion != oldExclusion || reset {
+		_, err = tx.ExecContext(ctx, `UPDATE assets SET metadata=?,favorite=?,state=?,exclusion=?,error_code=?,attempts=?,
+			next_at=CASE WHEN ? THEN 0 ELSE next_at END WHERE account_id=? AND id=?`,
+			metadata, favorite, target, exclusion, code, attempts, reset, e.opts.AccountID, a.ID)
+		if err != nil {
+			return err
+		}
 	}
 	return e.discoverPair(ctx, tx, a, exclusion, retire)
 }
