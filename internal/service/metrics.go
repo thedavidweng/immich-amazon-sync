@@ -4,10 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/config"
@@ -29,7 +29,7 @@ func (s *Service) StatusReport(ctx context.Context, id string) (Report, error) {
 	report := Report{Accounts: make([]AccountResult, len(accounts))}
 	for i, account := range accounts {
 		result := AccountResult{Account: AccountHash(account.ID), Code: "ok"}
-		engine, _, engineErr := newEngine(ctx, s.store, cfg, account, s.accountState(account.ID), s.log)
+		engine, engineErr := newLocalEngine(s.store, cfg, account, s.accountState(account.ID), s.log)
 		if engineErr != nil {
 			result.Code = Code(engineErr)
 			report.Accounts[i] = result
@@ -126,7 +126,15 @@ type metricWriter struct {
 }
 
 func (m *metricWriter) family(name, help, kind string) {
-	fmt.Fprintf(&m.b, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
+	m.b.WriteString("# HELP ")
+	m.b.WriteString(name)
+	m.b.WriteByte(' ')
+	m.b.WriteString(help)
+	m.b.WriteString("\n# TYPE ")
+	m.b.WriteString(name)
+	m.b.WriteByte(' ')
+	m.b.WriteString(kind)
+	m.b.WriteByte('\n')
 }
 
 func (m *metricWriter) series(name string, value int64, labels ...string) {
@@ -137,11 +145,18 @@ func (m *metricWriter) series(name string, value int64, labels ...string) {
 			if i > 0 {
 				m.b.WriteByte(',')
 			}
-			fmt.Fprintf(&m.b, "%s=%q", labels[i], metricLabel(labels[i+1]))
+			m.b.WriteString(labels[i])
+			m.b.WriteByte('=')
+			m.b.WriteByte('"')
+			m.b.WriteString(metricLabel(labels[i+1]))
+			m.b.WriteByte('"')
 		}
 		m.b.WriteByte('}')
 	}
-	fmt.Fprintf(&m.b, " %d\n", value)
+	m.b.WriteByte(' ')
+	var number [20]byte
+	_, _ = m.b.Write(strconv.AppendInt(number[:0], value, 10))
+	m.b.WriteByte('\n')
 }
 
 func boolInt(value bool) int64 {
@@ -151,11 +166,63 @@ func boolInt(value bool) int64 {
 	return 0
 }
 
+var mediaStates = []struct {
+	state string
+	value func(syncer.Status) int
+}{
+	{"pending", func(s syncer.Status) int { return s.Pending }},
+	{"staged", func(s syncer.Status) int { return s.Staged }},
+	{"running", func(s syncer.Status) int { return s.Running }},
+	{"unconfirmed", func(s syncer.Status) int { return s.Unconfirmed }},
+	{"confirmed", func(s syncer.Status) int { return s.Confirmed }},
+	{"existing", func(s syncer.Status) int { return s.Existing }},
+	{"failed", func(s syncer.Status) int { return s.Failed }},
+	{"blocked", func(s syncer.Status) int { return s.Blocked }},
+	{"skipped", func(s syncer.Status) int { return s.Skipped }},
+	{"deferred", func(s syncer.Status) int { return s.Deferred }},
+	{"deletion_pending", func(s syncer.Status) int { return s.DeletePending }},
+	{"deleted", func(s syncer.Status) int { return s.Deleted }},
+}
+var favoriteStates = []struct {
+	state string
+	value func(syncer.Status) int
+}{
+	{"desired", func(s syncer.Status) int { return s.FavoritesDesired }},
+	{"observed", func(s syncer.Status) int { return s.FavoritesObserved }},
+	{"applied", func(s syncer.Status) int { return s.FavoritesApplied }},
+	{"preserved", func(s syncer.Status) int { return s.FavoritesPreserved }},
+	{"pending", func(s syncer.Status) int { return s.FavoritesPending }},
+	{"failed", func(s syncer.Status) int { return s.FavoritesFailed }},
+	{"uncertain", func(s syncer.Status) int { return s.FavoritesUncertain }},
+	{"unknown", func(s syncer.Status) int { return s.FavoritesUnknown }},
+	{"conflict", func(s syncer.Status) int { return s.FavoritesConflict }},
+}
+var albumStates = []struct {
+	state string
+	value func(syncer.Status) int
+}{
+	{"active", func(s syncer.Status) int { return s.AlbumsActive }},
+	{"inaccessible", func(s syncer.Status) int { return s.AlbumsInaccessible }},
+	{"pending", func(s syncer.Status) int { return s.AlbumsPending }},
+	{"unconfirmed", func(s syncer.Status) int { return s.AlbumsUnconfirmed }},
+	{"failed", func(s syncer.Status) int { return s.AlbumsFailed }},
+}
+var associationStates = []struct {
+	state string
+	value func(syncer.Status) int
+}{
+	{"pending", func(s syncer.Status) int { return s.AssociationsPending }},
+	{"unconfirmed", func(s syncer.Status) int { return s.AssociationsUnconfirmed }},
+	{"failed", func(s syncer.Status) int { return s.AssociationsFailed }},
+}
+var categories = []string{"photo", "video", "other"}
+
 // renderMetrics emits every declared signal exactly once per account. Labels
 // are limited to the hashed account and finite state, reason, code, mode and
 // category vocabularies; filenames, asset IDs, URLs and secrets never appear.
 func renderMetrics(report Report) string {
 	var m metricWriter
+	m.b.Grow(2048 + len(report.Accounts)*8192)
 	m.family("immich_amazon_sync_account_available", "Durable status could be read for this account.", "gauge")
 	m.family("immich_amazon_sync_media", "Media count by durable lifecycle state.", "gauge")
 	m.family("immich_amazon_sync_errors", "Recorded finite error codes.", "gauge")
@@ -175,57 +242,6 @@ func renderMetrics(report Report) string {
 	m.family("immich_amazon_sync_usage_bytes", "Observed storage usage bytes by category and kind.", "gauge")
 	m.family("immich_amazon_sync_usage_items", "Observed storage usage item count by category and kind.", "gauge")
 	m.family("immich_amazon_sync_usage_hold", "Active quota or video hold flags.", "gauge")
-
-	mediaStates := []struct {
-		state string
-		value func(syncer.Status) int
-	}{
-		{"pending", func(s syncer.Status) int { return s.Pending }},
-		{"staged", func(s syncer.Status) int { return s.Staged }},
-		{"running", func(s syncer.Status) int { return s.Running }},
-		{"unconfirmed", func(s syncer.Status) int { return s.Unconfirmed }},
-		{"confirmed", func(s syncer.Status) int { return s.Confirmed }},
-		{"existing", func(s syncer.Status) int { return s.Existing }},
-		{"failed", func(s syncer.Status) int { return s.Failed }},
-		{"blocked", func(s syncer.Status) int { return s.Blocked }},
-		{"skipped", func(s syncer.Status) int { return s.Skipped }},
-		{"deferred", func(s syncer.Status) int { return s.Deferred }},
-		{"deletion_pending", func(s syncer.Status) int { return s.DeletePending }},
-		{"deleted", func(s syncer.Status) int { return s.Deleted }},
-	}
-	favoriteStates := []struct {
-		state string
-		value func(syncer.Status) int
-	}{
-		{"desired", func(s syncer.Status) int { return s.FavoritesDesired }},
-		{"observed", func(s syncer.Status) int { return s.FavoritesObserved }},
-		{"applied", func(s syncer.Status) int { return s.FavoritesApplied }},
-		{"preserved", func(s syncer.Status) int { return s.FavoritesPreserved }},
-		{"pending", func(s syncer.Status) int { return s.FavoritesPending }},
-		{"failed", func(s syncer.Status) int { return s.FavoritesFailed }},
-		{"uncertain", func(s syncer.Status) int { return s.FavoritesUncertain }},
-		{"unknown", func(s syncer.Status) int { return s.FavoritesUnknown }},
-		{"conflict", func(s syncer.Status) int { return s.FavoritesConflict }},
-	}
-	albumStates := []struct {
-		state string
-		value func(syncer.Status) int
-	}{
-		{"active", func(s syncer.Status) int { return s.AlbumsActive }},
-		{"inaccessible", func(s syncer.Status) int { return s.AlbumsInaccessible }},
-		{"pending", func(s syncer.Status) int { return s.AlbumsPending }},
-		{"unconfirmed", func(s syncer.Status) int { return s.AlbumsUnconfirmed }},
-		{"failed", func(s syncer.Status) int { return s.AlbumsFailed }},
-	}
-	associationStates := []struct {
-		state string
-		value func(syncer.Status) int
-	}{
-		{"pending", func(s syncer.Status) int { return s.AssociationsPending }},
-		{"unconfirmed", func(s syncer.Status) int { return s.AssociationsUnconfirmed }},
-		{"failed", func(s syncer.Status) int { return s.AssociationsFailed }},
-	}
-	categories := []string{"photo", "video", "other"}
 
 	for _, account := range report.Accounts {
 		available := account.Code == "ok"

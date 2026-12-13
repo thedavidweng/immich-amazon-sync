@@ -80,12 +80,7 @@ type adminBackend struct {
 func (b *adminBackend) Config() config.Config {
 	b.Service.mu.Lock()
 	defer b.Service.mu.Unlock()
-	cfg := b.cfg
-	cfg.Accounts = append([]config.Account(nil), cfg.Accounts...)
-	for i := range cfg.Accounts {
-		cfg.Accounts[i].AlbumIDs = append([]string(nil), cfg.Accounts[i].AlbumIDs...)
-	}
-	return cfg
+	return cloneConfig(b.cfg)
 }
 
 func (b *adminBackend) Save(cfg config.Config) error {
