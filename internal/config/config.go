@@ -5,20 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/thedavidweng/amazon-photos/pkg/aphotos"
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
 	"github.com/thedavidweng/immich-amazon-sync/internal/direct"
 	"github.com/thedavidweng/immich-amazon-sync/internal/filter"
-	"github.com/thedavidweng/immich-amazon-sync/internal/window"
 )
 
 type Config struct {
@@ -202,26 +196,6 @@ func mediaTypes(videos bool) []string {
 	return []string{"image"}
 }
 
-func (a Account) normalizeFilters() (Account, error) {
-	if a.Filters != nil && a.IncludeVideos != nil {
-		return a, errors.New("filter_conflict")
-	}
-	if a.Filters != nil {
-		if err := a.Filters.Validate(); err != nil {
-			return a, err
-		}
-		policy := a.Filters.Normalize()
-		a.Filters = &policy
-		return a, nil
-	}
-	policy := a.Policy()
-	if err := policy.Validate(); err != nil {
-		return a, err
-	}
-	a.Filters, a.IncludeVideos = &policy, nil
-	return a, nil
-}
-
 // DeletionConfirmationPhrase is the exact text a configuration must contain to
 // turn deletion propagation on. Turning it off is never gated.
 const DeletionConfirmationPhrase = "ENABLE DELETIONS"
@@ -261,120 +235,21 @@ func Load(path string) (Config, error) {
 			if cfg.Accounts[i].Filters == nil && cfg.Accounts[i].IncludeVideos == nil {
 				continue
 			}
-			account, err := cfg.Accounts[i].normalizeFilters()
-			if err != nil {
+			if err := cfg.Accounts[i].normalizeFilters(); err != nil {
 				return cfg, err
 			}
-			cfg.Accounts[i] = account
 		}
-	} else if os.Getenv("IMMICH_URL") != "" {
-		library, err := envBool("LIBRARY")
-		if err != nil {
-			return cfg, errors.New("library_invalid")
-		}
-		managedWorkflow := false
-		if value := os.Getenv("MANAGED_WORKFLOW"); value != "" {
-			var err error
-			managedWorkflow, err = strconv.ParseBool(value)
-			if err != nil {
-				return cfg, errors.New("managed_workflow_invalid")
-			}
-		}
-		livePhoto := bridge.LivePhotoMode(os.Getenv("LIVE_PHOTO_MODE"))
-		if livePhoto == "" {
-			livePhoto = bridge.LivePhotoStillOnly
-		}
-		if !livePhoto.Valid() {
-			return cfg, errors.New("live_photo_mode_invalid")
-		}
-		threshold := int64(0)
-		if value := os.Getenv("VIDEO_USAGE_THRESHOLD_BYTES"); value != "" {
-			var err error
-			threshold, err = strconv.ParseInt(value, 10, 64)
-			if err != nil || threshold < 0 {
-				return cfg, errors.New("video_usage_threshold_invalid")
-			}
-		}
-		hold, err := envBool("HOLD_VIDEOS_AT_THRESHOLD")
-		if err != nil {
-			return cfg, errors.New("hold_videos_at_threshold_invalid")
-		}
-		favoritesTakeover := false
-		if value := os.Getenv("FAVORITES_TAKEOVER"); value != "" {
-			var err error
-			favoritesTakeover, err = strconv.ParseBool(value)
-			if err != nil {
-				return cfg, errors.New("favorites_takeover_invalid")
-			}
-		}
-		account := Account{
-			ID: "default", ImmichURL: os.Getenv("IMMICH_URL"),
-			APIKeyFile: os.Getenv("IMMICH_API_KEY_FILE"), apiKey: os.Getenv("IMMICH_API_KEY"),
-			AmazonRegion: os.Getenv("AMAZON_REGION"),
-			AmazonParent: os.Getenv("AMAZON_PARENT"),
-			CookieFile:   os.Getenv("AMAZON_COOKIE_FILE"), cookie: os.Getenv("AMAZON_COOKIE"),
-			AlbumIDs:                 splitIDs(os.Getenv("ALBUM_IDS")),
-			Library:                  library,
-			AlbumSyncMode:            os.Getenv("ALBUM_SYNC_MODE"),
-			Favorites:                os.Getenv("FAVORITES"),
-			LivePhotoMode:            os.Getenv("LIVE_PHOTO_MODE"),
-			FavoritesTakeover:        favoritesTakeover,
-			ManagedWorkflow:          managedWorkflow,
-			WorkflowAPIKeyFile:       os.Getenv("IMMICH_WORKFLOW_API_KEY_FILE"),
-			WorkflowCallbackURL:      os.Getenv("WORKFLOW_CALLBACK_URL"),
-			WorkflowSecretFile:       os.Getenv("WORKFLOW_SECRET_FILE"),
-			VideoUsageThresholdBytes: threshold,
-			HoldVideosAtThreshold:    hold,
-			TransferWindow: environmentWindow(os.Getenv("TRANSFER_TIMEZONE"),
-				os.Getenv("TRANSFER_WINDOW_START"), os.Getenv("TRANSFER_WINDOW_END")),
-		}
-		if attemptValue := os.Getenv("RETRY_MAX_ATTEMPTS"); attemptValue != "" {
-			attempts, err := strconv.Atoi(attemptValue)
-			if err != nil {
-				return cfg, errors.New("retry_max_attempts_invalid")
-			}
-			if account.Retry == nil {
-				account.Retry = &Retry{}
-			}
-			account.Retry.MaxAttempts = attempts
-		}
-		if delayValue := os.Getenv("RETRY_MAX_DELAY"); delayValue != "" {
-			if _, err := time.ParseDuration(delayValue); err != nil {
-				return cfg, errors.New("retry_max_delay_invalid")
-			}
-			if account.Retry == nil {
-				account.Retry = &Retry{}
-			}
-			account.Retry.MaxDelay = delayValue
-		}
-		policy, err := envFilters()
+	} else {
+		account, ok, err := environmentAccount()
 		if err != nil {
 			return cfg, err
 		}
-		account.Filters = policy
-		cfg.Accounts = []Account{account}
-	}
-	if value := os.Getenv("DATA_DIR"); value != "" {
-		cfg.DataDir = value
-	}
-	if value := os.Getenv("LISTEN"); value != "" {
-		cfg.Listen = value
-	}
-	if value := os.Getenv("ADMIN_PASSWORD_FILE"); value != "" {
-		cfg.AdminPasswordFile = value
-	}
-	if value := os.Getenv("WEBHOOK_SECRET_FILE"); value != "" {
-		cfg.WebhookSecretFile = value
-	}
-	if value := os.Getenv("METRICS"); value != "" {
-		enabled, err := strconv.ParseBool(value)
-		if err != nil {
-			return cfg, errors.New("metrics_invalid")
+		if ok {
+			cfg.Accounts = []Account{account}
 		}
-		cfg.Metrics = enabled
 	}
-	if value := os.Getenv("METRICS_TOKEN_FILE"); value != "" {
-		cfg.MetricsTokenFile = value
+	if err := applyEnvironmentOverrides(&cfg); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }
@@ -400,227 +275,6 @@ func (a Account) PairMode() bridge.LivePhotoMode {
 	return bridge.LivePhotoMode(a.LivePhotoMode)
 }
 
-var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
-
-// envFilters builds the filter policy for the environment-only account. It
-// keeps INCLUDE_VIDEOS as the legacy migration input and rejects combining it
-// with the explicit MEDIA_TYPES rule.
-func envFilters() (*filter.Policy, error) {
-	policy := filter.Policy{MediaTypes: []string{"image"}}
-	if value := os.Getenv("INCLUDE_VIDEOS"); value != "" {
-		if os.Getenv("MEDIA_TYPES") != "" {
-			return nil, errors.New("filter_conflict")
-		}
-		videos, err := strconv.ParseBool(value)
-		if err != nil {
-			return nil, errors.New("include_videos_invalid")
-		}
-		policy.MediaTypes = mediaTypes(videos)
-	}
-	if value := os.Getenv("MEDIA_TYPES"); value != "" {
-		policy.MediaTypes = splitIDs(value)
-	}
-	if value := os.Getenv("MAX_ORIGINAL_BYTES"); value != "" {
-		limit, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || limit < 0 {
-			return nil, errors.New("filter_max_original_bytes_invalid")
-		}
-		policy.MaxOriginalBytes = limit
-	}
-	if value := os.Getenv("SKIP_RAW"); value != "" {
-		skip, err := strconv.ParseBool(value)
-		if err != nil {
-			return nil, errors.New("filter_skip_raw_invalid")
-		}
-		policy.SkipRAW = skip
-	}
-	if value := os.Getenv("INCLUDE_ARCHIVED"); value != "" {
-		include, err := strconv.ParseBool(value)
-		if err != nil {
-			return nil, errors.New("filter_include_archived_invalid")
-		}
-		policy.IncludeArchived = &include
-	}
-	if value := os.Getenv("EXCLUDED_TAGS"); value != "" {
-		policy.ExcludedTags = splitIDs(value)
-	}
-	if err := policy.Validate(); err != nil {
-		return nil, err
-	}
-	normalized := policy.Normalize()
-	return &normalized, nil
-}
-
-// environmentWindow builds the environment-mode transfer window. Empty values
-// leave the window absent; partial or invalid values fail validation.
-func environmentWindow(timezone, start, end string) *TransferWindow {
-	if timezone == "" && start == "" && end == "" {
-		return nil
-	}
-	return &TransferWindow{Timezone: timezone, Start: start, End: end}
-}
-
-func (w *TransferWindow) validate() error {
-	if w == nil {
-		return nil
-	}
-	// One validated constructor: the engine dispatches with exactly the window
-	// this configuration check accepted, so the two cannot diverge.
-	_, err := window.New(w.Timezone, w.Start, w.End)
-	return err
-}
-
-// loopbackListen reports whether a listen address only accepts local
-// connections. Empty hosts bind every interface and are never private.
-func loopbackListen(listen string) bool {
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil || host == "" {
-		return false
-	}
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func (c Config) Validate() error {
-	if strings.TrimSpace(c.DataDir) == "" {
-		return errors.New("data_directory_required")
-	}
-	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
-		return errors.New("listen_address_invalid")
-	}
-	duration, err := time.ParseDuration(c.ScanInterval)
-	if err != nil || duration < time.Second {
-		return errors.New("scan_interval_invalid")
-	}
-	if c.Workers < 1 || c.Workers > 8 || c.MaxStagingFiles < 0 || c.MaxStagingBytes < 1 || c.BytesPerSecond < 0 {
-		return errors.New("resource_limits_invalid")
-	}
-	switch c.LogLevel {
-	case "debug", "info", "warn", "error":
-	default:
-		return errors.New("log_level_invalid")
-	}
-	if len(c.Accounts) == 0 && c.AdminPasswordFile == "" {
-		return errors.New("accounts_required")
-	}
-	if c.MetricsTokenFile != "" && !c.Metrics {
-		return errors.New("metrics_token_invalid")
-	}
-	if c.Metrics {
-		if _, _, err := net.SplitHostPort(c.Listen); err != nil {
-			return errors.New("listen_address_invalid")
-		}
-		if c.MetricsTokenFile == "" && !loopbackListen(c.Listen) {
-			// Metrics are private by construction: either the listener is
-			// loopback-only or an explicit bearer token is required.
-			return errors.New("metrics_listener_public")
-		}
-	}
-	seen := make(map[string]bool)
-	for _, account := range c.Accounts {
-		if !identifier.MatchString(account.ID) || seen[account.ID] {
-			return errors.New("account_id_invalid")
-		}
-		seen[account.ID] = true
-		if account.Filters != nil && account.IncludeVideos != nil {
-			return errors.New("filter_conflict")
-		}
-		if account.Filters != nil {
-			if err := account.Filters.Validate(); err != nil {
-				return err
-			}
-		} else if err := account.Policy().Validate(); err != nil {
-			return err
-		}
-		u, err := url.Parse(account.ImmichURL)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-			return errors.New("immich_url_invalid")
-		}
-		if account.AmazonRegion == "" {
-			return errors.New("amazon_region_required")
-		}
-		if _, err := aphotos.ResolveRegion(aphotos.Region(account.AmazonRegion)); err != nil {
-			return errors.New("amazon_region_invalid")
-		}
-		if err := validParent(account.AmazonParent); err != nil {
-			return err
-		}
-		if (account.APIKeyFile == "" && account.apiKey == "") || (account.CookieFile == "" && account.cookie == "") {
-			return errors.New("credentials_required")
-		}
-		if account.APIKeyFile != "" && account.apiKey != "" || account.CookieFile != "" && account.cookie != "" {
-			return errors.New("credential_sources_conflict")
-		}
-		mode := account.AlbumMode()
-		if !mode.Valid() {
-			return errors.New("album_sync_mode_invalid")
-		}
-		if account.MirrorAlbums && account.AlbumSyncMode != "" && mode != bridge.AlbumSyncSelected {
-			return errors.New("album_sync_mode_conflict")
-		}
-		if len(account.AlbumIDs) == 0 && !account.Library {
-			return errors.New("source_scope_required")
-		}
-		if account.Library && len(account.AlbumIDs) > 0 {
-			return errors.New("source_scope_conflict")
-		}
-		if mode == bridge.AlbumSyncSelected && (len(account.AlbumIDs) == 0 || account.Library) {
-			return errors.New("source_scope_conflict")
-		}
-		if account.Deletions && account.DeletionConfirmation != DeletionConfirmationPhrase {
-			return errors.New("deletion_confirmation_required")
-		}
-		if account.WorkflowAPIKeyFile != "" && account.WorkflowAPIKeyFile == account.APIKeyFile {
-			return errors.New("workflow_credentials_conflict")
-		}
-		if account.WorkflowCallbackURL != "" {
-			if err := validateCallback(account.WorkflowCallbackURL, account.ID); err != nil {
-				return err
-			}
-		}
-		if account.ManagedWorkflow {
-			if account.WorkflowAPIKeyFile == "" || account.WorkflowSecretFile == "" || account.WorkflowCallbackURL == "" {
-				return errors.New("workflow_configuration_required")
-			}
-		}
-		switch account.Favorites {
-		case "", "off", "add_only", "mirror":
-		default:
-			return errors.New("favorites_invalid")
-		}
-		if !account.PairMode().Valid() {
-			return errors.New("live_photo_mode_invalid")
-		}
-		if account.VideoUsageThresholdBytes < 0 {
-			return errors.New("video_usage_threshold_invalid")
-		}
-		if account.HoldVideosAtThreshold && account.VideoUsageThresholdBytes == 0 {
-			return errors.New("video_usage_threshold_required")
-		}
-		if account.FavoritesTakeover && account.Favorites != "mirror" {
-			return errors.New("favorites_takeover_requires_mirror")
-		}
-		if err := account.TransferWindow.validate(); err != nil {
-			return err
-		}
-		if err := account.Retry.validate(); err != nil {
-			return err
-		}
-		if _, err := direct.New(account.Roots()); err != nil {
-			return errors.New("direct_root_invalid")
-		}
-		for _, id := range account.AlbumIDs {
-			if !identifier.MatchString(id) {
-				return errors.New("album_id_invalid")
-			}
-		}
-	}
-	return nil
-}
-
 func ReadSecret(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -640,23 +294,6 @@ func (a Account) WorkflowKey() (string, error) {
 		return "", errors.New("workflow_configuration_required")
 	}
 	return ReadSecret(a.WorkflowAPIKeyFile)
-}
-
-// validateCallback accepts only a plain HTTP(S) URL that ends in this account's
-// event endpoint, so a generated workflow can never post events elsewhere.
-func validateCallback(value, accountID string) error {
-	u, err := url.Parse(value)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
-		u.RawFragment != "" || u.RawPath != "" || !strings.HasSuffix(u.Path, "/events/"+accountID) {
-		return errors.New("workflow_callback_url_invalid")
-	}
-	for segment := range strings.SplitSeq(u.Path, "/") {
-		if segment == "." || segment == ".." {
-			return errors.New("workflow_callback_url_invalid")
-		}
-	}
-	return nil
 }
 
 func (a Account) Secrets() (Secrets, error) {
@@ -700,11 +337,9 @@ func (c Config) Save(path string) error {
 		if out.Accounts[i].Filters == nil && out.Accounts[i].IncludeVideos == nil {
 			continue
 		}
-		account, err := out.Accounts[i].normalizeFilters()
-		if err != nil {
+		if err := out.Accounts[i].normalizeFilters(); err != nil {
 			return err
 		}
-		out.Accounts[i] = account
 	}
 	var data bytes.Buffer
 	if err := json.NewEncoder(&data).Encode(out); err != nil || data.Len() > maxConfigBytes {
@@ -738,27 +373,4 @@ func splitIDs(value string) []string {
 		parts[i] = strings.TrimSpace(parts[i])
 	}
 	return parts
-}
-
-// validParent accepts an exact folder name or an "id:"-prefixed node ID.
-// A name is a single path segment; nested paths are rejected so a typo cannot
-// silently target an unintended tree.
-func validParent(value string) error {
-	if value == "" {
-		return nil
-	}
-	name, isID := strings.CutPrefix(value, "id:")
-	if isID && strings.TrimSpace(name) == "" || !isID &&
-		(strings.ContainsAny(value, "/\\\r\n") || value == "." || value == ".." || strings.TrimSpace(value) == "") {
-		return errors.New("amazon_parent_invalid")
-	}
-	return nil
-}
-
-func envBool(name string) (bool, error) {
-	value := os.Getenv(name)
-	if value == "" {
-		return false, nil
-	}
-	return strconv.ParseBool(value)
 }
