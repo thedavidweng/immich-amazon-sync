@@ -1,6 +1,6 @@
 [tools]
 go = "1.27.5"
-golangci-lint = "2.15.0"
+golangci-lint = "2.16.0"
 hk = "2.16.0"
 "aqua:jdx/jactionlint" = "2.7.1"
 zizmor = "1.33.1"
