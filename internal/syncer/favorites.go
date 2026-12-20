@@ -294,8 +294,8 @@ func (e *Engine) favoriteConflicts(ctx context.Context) (int, error) {
 }
 
 // reconcileFavoriteOutcome is the durable write one reconciled node earned.
-// Remote verification and mutation happen in the parallel phase; only the
-// outcome is written, in input order, inside one batch transaction.
+// Remote verification and mutation happen in the parallel phase; the outcome
+// is a single self-contained UPDATE written as soon as its node finishes.
 type reconcileFavoriteOutcome struct {
 	item     pendingFavorite
 	write    bool
@@ -304,6 +304,7 @@ type reconcileFavoriteOutcome struct {
 	applied  bool
 	state    string
 	err      error
+	storeErr error
 }
 
 // reconcileFavoriteRemote reconciles one node from an authoritative read.
@@ -360,34 +361,26 @@ func (e *Engine) reconcileFavoriteRemote(ctx context.Context, item pendingFavori
 }
 
 // reconcileApplyFavorites runs the remote phase of every due node with
-// bounded concurrency, then persists all outcomes in input order inside one
-// transaction. Per-node intent still precedes its own mutation because the
-// remote phase of each node is self-contained.
+// bounded concurrency. Each outcome is one self-contained UPDATE persisted
+// the moment its node finishes, so a crash mid-batch loses no ownership a
+// completed mutation already earned. Cancellation never blocks that write.
 func (e *Engine) reconcileApplyFavorites(ctx context.Context, due []pendingFavorite) error {
 	if len(due) == 0 {
 		return nil
 	}
-	outcomes := reconcileParallelOutcomes(ctx, due, reconcileWorkers, e.reconcileFavoriteRemote)
 	errCtx := context.WithoutCancel(ctx)
-	var tx *sql.Tx
-	for _, out := range outcomes {
-		if !out.write {
-			continue
-		}
-		if tx == nil {
-			var err error
-			tx, err = e.store.db.BeginTx(errCtx, nil)
-			if err != nil {
-				return errors.New("storage_unavailable")
+	outcomes := reconcileParallelOutcomes(ctx, due, reconcileWorkers,
+		func(ctx context.Context, item pendingFavorite) reconcileFavoriteOutcome {
+			out := e.reconcileFavoriteRemote(ctx, item)
+			if out.write {
+				if err := e.writeFavoriteOutcome(errCtx, out); err != nil {
+					out.storeErr = err
+				}
 			}
-		}
-		if err := e.writeFavoriteOutcome(errCtx, tx, out); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-	}
-	if tx != nil {
-		if err := tx.Commit(); err != nil {
+			return out
+		})
+	for _, out := range outcomes {
+		if out.storeErr != nil {
 			return errors.New("storage_unavailable")
 		}
 	}
@@ -410,10 +403,10 @@ func (e *Engine) reconcileApplyFavorites(ctx context.Context, due []pendingFavor
 	return nil
 }
 
-func (e *Engine) writeFavoriteOutcome(ctx context.Context, tx *sql.Tx, out reconcileFavoriteOutcome) error {
+func (e *Engine) writeFavoriteOutcome(ctx context.Context, out reconcileFavoriteOutcome) error {
 	now := e.opts.Now()
 	if out.settle {
-		if _, err := tx.ExecContext(ctx, `UPDATE favorites SET state=?,applied=?,observed=?,
+		if _, err := e.store.db.ExecContext(ctx, `UPDATE favorites SET state=?,applied=?,observed=?,
 			attempts=0,next_at=0,error_code='',checked_at=?,updated_at=? WHERE account_id=? AND node_id=?`,
 			out.state, boolInt(out.applied), boolInt(out.observed), now.UnixMilli(),
 			now.UTC().Format(time.RFC3339Nano), e.opts.AccountID, out.item.nodeID); err != nil {
@@ -428,7 +421,7 @@ func (e *Engine) writeFavoriteOutcome(ctx context.Context, tx *sql.Tx, out recon
 		state, code = favoriteUncertain, bridge.FavoriteUnconfirmed
 	}
 	attempts := out.item.attempts + 1
-	if _, err := tx.ExecContext(ctx, `UPDATE favorites SET state=?,
+	if _, err := e.store.db.ExecContext(ctx, `UPDATE favorites SET state=?,
 		error_code=?,attempts=?,next_at=?,updated_at=? WHERE account_id=? AND node_id=?`,
 		state, code, attempts, now.Add(e.retryDelay(attempts-1, out.err)).UnixMilli(),
 		now.UTC().Format(time.RFC3339Nano), e.opts.AccountID, out.item.nodeID); err != nil {
