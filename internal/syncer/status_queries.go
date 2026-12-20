@@ -26,7 +26,11 @@ func statusStmt(db *sql.DB, query string) (*sql.Stmt, error) {
 	if err != nil {
 		return nil, errors.New("storage_unavailable")
 	}
-	cached, _ := byQuery.LoadOrStore(query, stmt)
+	cached, loaded := byQuery.LoadOrStore(query, stmt)
+	if loaded {
+		// A concurrent first read won the race; the loser must not leak.
+		_ = stmt.Close()
+	}
 	return cached.(*sql.Stmt), nil
 }
 
