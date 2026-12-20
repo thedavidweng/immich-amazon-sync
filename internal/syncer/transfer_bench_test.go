@@ -57,10 +57,12 @@ func xferBenchEngine(store *Store) *Engine {
 func BenchmarkDrainSelection10k(b *testing.B) {
 	store := benchStore(b)
 	seedXferBenchQueue(b, store, 10000)
-	e := xferBenchEngine(store)
 	ctx := context.Background()
 	b.ResetTimer()
 	for range b.N {
+		// One rep is one drain: a fresh engine boundary so the drain-local
+		// snapshot is selected exactly once, then popped for every dispatch.
+		e := xferBenchEngine(store)
 		attempted := make(map[string]bool, 64)
 		for range 64 {
 			j, err := e.nextJob(ctx, attempted)
@@ -71,6 +73,7 @@ func BenchmarkDrainSelection10k(b *testing.B) {
 				break
 			}
 		}
+		xferDrains.Delete(e)
 	}
 }
 

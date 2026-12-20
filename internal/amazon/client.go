@@ -17,7 +17,7 @@ type Client struct {
 	sdk      metadataSDK
 	mu       sync.Mutex
 	rootNode *aphotos.Node
-	parents  map[string]bool
+	cache    xferNodeCache
 }
 
 // Only metadata calls receive deadlines; the embedded SDK upload keeps its caller context.
@@ -159,7 +159,7 @@ func NewWithClient(sdk *aphotos.Client) (*Client, error) {
 	if sdk == nil {
 		return nil, &bridge.Error{Code: bridge.Protocol}
 	}
-	return &Client{sdk: metadataSDK{sdk}, parents: map[string]bool{}}, nil
+	return &Client{sdk: metadataSDK{sdk}, cache: newXferNodeCache()}, nil
 }
 
 // CaptureDateCapability is the capture-date write support proven by the pinned
