@@ -11,7 +11,7 @@ mise run check
 ```
 
 The single read-only gate runs stock `gofmt`, module tidy drift detection,
-`go vet`, build, offline tests, the race detector, golangci-lint and jactionlint
+`go vet`, build, offline tests, the race detector, golangci-lint and arbitre
 workflow safety/syntax checks. Without mise, install the versions in `mise.toml`
 and run `sh scripts/check.sh`. Use `mise run fmt` to format intentionally.
 Race tests need a host C compiler; shipped binaries use `CGO_ENABLED=0`.
@@ -69,7 +69,7 @@ to CI. Test fixture updates separately from upstream monitoring. PR checks
 must remain deterministic.
 
 CI uses SHA-pinned official checkout and buildx actions, the SHA-pinned mise
-action for Go and golangci-lint, and the upstream jactionlint action. Maintainers
+action for Go and golangci-lint, and the upstream arbitre action. Maintainers
 publish only by deliberately pushing a new `vMAJOR.MINOR.PATCH` tag. The
 publication workflow reruns CI, refuses existing version/commit image tags, then
 publishes `ghcr.io/thedavidweng/immich-amazon-sync` for both Linux architectures,
