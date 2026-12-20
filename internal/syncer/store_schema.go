@@ -4,14 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
-	"github.com/thedavidweng/immich-amazon-sync/internal/direct"
 	_ "modernc.org/sqlite"
 )
 
@@ -21,72 +18,12 @@ type Store struct {
 	lock       *os.File
 	readOnly   bool
 	runs       sync.Map
+	prep       sync.Map
 	staging    sync.Mutex
 	stageBytes int64
 	stageFiles int
 	directMu   sync.Mutex
 	direct     map[string]*DirectCounters
-}
-
-// DirectCounters reports read-only mount diagnostics for one account. Counters
-// are process-local: they describe this process and reset on restart. No path,
-// filename or remote payload is ever recorded. BytesAvoided counts originals
-// read from an approved mount; APIBytes counts originals downloaded from the
-// Immich API.
-type DirectCounters struct {
-	Reads        int            `json:"reads"`
-	BytesAvoided int64          `json:"bytes_avoided"`
-	APIBytes     int64          `json:"api_bytes"`
-	Fallbacks    map[string]int `json:"fallbacks,omitempty"`
-	Failures     map[string]int `json:"failures,omitempty"`
-}
-
-func (s *Store) directFor(account string) *DirectCounters {
-	c := s.direct[account]
-	if c == nil {
-		c = &DirectCounters{Fallbacks: map[string]int{}, Failures: map[string]int{}}
-		s.direct[account] = c
-	}
-	return c
-}
-
-func (s *Store) recordDirect(account string, n int64) {
-	s.directMu.Lock()
-	defer s.directMu.Unlock()
-	c := s.directFor(account)
-	c.Reads++
-	c.BytesAvoided += n
-}
-
-func (s *Store) recordAPI(account string, n int64) {
-	s.directMu.Lock()
-	defer s.directMu.Unlock()
-	s.directFor(account).APIBytes += n
-}
-
-func (s *Store) recordDirectFallback(account string, outcome direct.Outcome) {
-	s.directMu.Lock()
-	defer s.directMu.Unlock()
-	s.directFor(account).Fallbacks[string(outcome)]++
-}
-
-func (s *Store) recordDirectFailure(account string, outcome direct.Outcome) {
-	s.directMu.Lock()
-	defer s.directMu.Unlock()
-	s.directFor(account).Failures[string(outcome)]++
-}
-
-func (s *Store) directCounters(account string) DirectCounters {
-	s.directMu.Lock()
-	defer s.directMu.Unlock()
-	recorded := s.directFor(account)
-	counters := DirectCounters{Reads: recorded.Reads, BytesAvoided: recorded.BytesAvoided,
-		APIBytes:  recorded.APIBytes,
-		Fallbacks: make(map[string]int, len(recorded.Fallbacks)),
-		Failures:  make(map[string]int, len(recorded.Failures))}
-	maps.Copy(counters.Fallbacks, recorded.Fallbacks)
-	maps.Copy(counters.Failures, recorded.Failures)
-	return counters
 }
 
 // schemaVersion is the highest ledger schema this binary understands. An
@@ -203,73 +140,6 @@ func (s *Store) Ping(ctx context.Context) error {
 	if err := s.db.PingContext(ctx); err != nil {
 		return errors.New("storage_unavailable")
 	}
-	return nil
-}
-
-func (s *Store) cleanStaging() error {
-	dir := filepath.Join(s.dir, "staging")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	rows, err := s.db.Query("SELECT stage_name FROM assets WHERE stage_name!=''")
-	if err != nil {
-		return err
-	}
-	used := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return err
-		}
-		used[name] = true
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range files {
-		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			return errors.New("storage_unavailable")
-		}
-		if strings.HasPrefix(entry.Name(), "original-") && !used[entry.Name()] {
-			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
-				return err
-			}
-			continue
-		}
-		s.stageBytes += info.Size()
-		s.stageFiles++
-	}
-	return nil
-}
-
-func (s *Store) removeStage(name string) error {
-	if name == "" {
-		return nil
-	}
-	if filepath.Base(name) != name || !strings.HasPrefix(name, "original-") {
-		return errors.New("storage_unavailable")
-	}
-	s.staging.Lock()
-	defer s.staging.Unlock()
-	path := filepath.Join(s.dir, "staging", name)
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return errors.New("storage_unavailable")
-	}
-	if err = os.Remove(path); err != nil {
-		return errors.New("storage_unavailable")
-	}
-	s.stageBytes -= info.Size()
-	s.stageFiles--
 	return nil
 }
 
