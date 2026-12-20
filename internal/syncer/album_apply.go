@@ -150,6 +150,7 @@ func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[strin
 				rollbackErrors()
 				return errors.New("storage_unavailable")
 			}
+			failed[m.index] = true
 			continue
 		}
 		if mutationErr != nil {
@@ -189,7 +190,10 @@ func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[strin
 		return errors.New("storage_unavailable")
 	}
 	// Final settlement is one transaction for the whole batch: every row
-	// either settles to its proven state or keeps its recorded error.
+	// either settles to its proven state or keeps its recorded error. The
+	// write is bookkeeping, not remote work, so it outlives cancellation;
+	// otherwise a canceled context would fail it and mask the batch's real
+	// error, including the authentication failures that pause the account.
 	var settleTx *sql.Tx
 	for i, m := range members {
 		remove := removes[i]
@@ -208,12 +212,12 @@ func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[strin
 		}
 		if settleTx == nil {
 			var err error
-			settleTx, err = e.store.db.BeginTx(ctx, nil)
+			settleTx, err = e.store.db.BeginTx(errCtx, nil)
 			if err != nil {
 				return errors.New("storage_unavailable")
 			}
 		}
-		if _, err = settleTx.ExecContext(ctx, `UPDATE memberships SET state=?,error_code=''
+		if _, err = settleTx.ExecContext(errCtx, `UPDATE memberships SET state=?,error_code=''
 			WHERE account_id=? AND scope=? AND node_id=?`, state, e.opts.AccountID, j.scope, m.id); err != nil {
 			_ = settleTx.Rollback()
 			return errors.New("storage_unavailable")
