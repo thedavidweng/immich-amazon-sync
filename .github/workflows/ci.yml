@@ -30,13 +30,13 @@ jobs:
           cache: "true"
       - name: Workflow safety and syntax
         id: workflows
-        uses: jdx/jactionlint@78d575f30adb2ba976bff105df28d1c152f2b14e # v2.7.1
+        uses: jdx/arbitre@e96132ce6c8d7f0053b56b652f86d8b5ae3e8ef5 # v3.1.0
         with:
           online: "false"
           strict-exit: "true"
       - name: Quality gate
         env:
-          JACTIONLINT: ${{ steps.workflows.outputs.executable }}
+          ARBITRE: ${{ steps.workflows.outputs.executable }}
         run: sh scripts/check.sh
       - name: Check generated drift
         run: git diff --exit-code
