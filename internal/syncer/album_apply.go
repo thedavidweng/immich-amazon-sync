@@ -71,33 +71,55 @@ func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[strin
 		}
 	}
 	type mutation struct {
+		pos    int
 		index  int
 		id     string
 		remove bool
 	}
 	mutations := make([]mutation, len(mutate))
 	for k, i := range mutate {
-		mutations[k] = mutation{index: i, id: members[i].id, remove: removes[i]}
+		mutations[k] = mutation{pos: k, index: i, id: members[i].id, remove: removes[i]}
 	}
+	// dispatched records whether the remote call was ever reached. A mutation
+	// cancellation stranded before dispatch left no remote trace, so its
+	// intent and ownership claim are reverted instead of settling.
+	dispatched := make([]bool, len(mutations))
 	mutationErrs := reconcileParallel(ctx, mutations, reconcileWorkers,
 		func(ctx context.Context, m mutation) error {
+			dispatched[m.pos] = true
 			if m.remove {
 				return e.target.RemoveMembers(ctx, j.target, []string{m.id})
 			}
 			return e.target.AddMembers(ctx, j.target, []string{m.id})
 		})
-	// Even a failed mutation may have committed remotely, so every mutated
-	// member is settled against the shared batch poll regardless of its
-	// mutation outcome.
-	settleItems := make([]reconcileSettleItem, len(mutations))
+	// Even a failed mutation may have committed remotely, so every dispatched
+	// mutation is settled against the shared batch poll regardless of its
+	// mutation outcome. Mutations never dispatched left no remote trace and
+	// are reverted rather than polled.
+	settleItems := make([]reconcileSettleItem, 0, len(mutations))
+	settlePos := make([]int, 0, len(mutations))
 	for k, m := range mutations {
-		settleItems[k] = reconcileSettleItem{id: m.id, want: !m.remove}
+		if !dispatched[k] {
+			continue
+		}
+		settlePos = append(settlePos, k)
+		settleItems = append(settleItems, reconcileSettleItem{id: m.id, want: !m.remove})
 	}
-	settleErrs := e.reconcileSettleMembers(ctx, j.target, settleItems)
+	polledErrs := e.reconcileSettleMembers(ctx, j.target, settleItems)
+	settleErrs := make([]error, len(mutations))
+	for s, k := range settlePos {
+		settleErrs[k] = polledErrs[s]
+	}
 	var firstErr error
 	failed := make([]bool, len(members))
 	errCtx := context.WithoutCancel(ctx)
 	var errorTx *sql.Tx
+	rollbackErrors := func() {
+		if errorTx != nil {
+			_ = errorTx.Rollback()
+			errorTx = nil
+		}
+	}
 	errorExec := func(query string, args ...any) error {
 		if errorTx == nil {
 			var err error
@@ -117,10 +139,24 @@ func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[strin
 	}
 	for k, m := range mutations {
 		mutationErr, settleErr := mutationErrs[k], settleErrs[k]
+		if !dispatched[k] {
+			// The remote call was never reached, so the unconfirmed intent
+			// and its ownership claim are lies: restore the exact prior row
+			// and let the next pass retry from honest state.
+			orig := members[m.index]
+			if dbErr := errorExec(`UPDATE memberships SET state=?,owned=?
+				WHERE account_id=? AND scope=? AND node_id=?`,
+				orig.state, orig.owned, e.opts.AccountID, j.scope, m.id); dbErr != nil {
+				rollbackErrors()
+				return errors.New("storage_unavailable")
+			}
+			continue
+		}
 		if mutationErr != nil {
 			code := errorCode(mutationErr)
 			if dbErr := errorExec(`UPDATE memberships SET error_code=?
 				WHERE account_id=? AND scope=? AND node_id=?`, code, e.opts.AccountID, j.scope, m.id); dbErr != nil {
+				rollbackErrors()
 				return errors.New("storage_unavailable")
 			}
 			if code == bridge.Authentication || code == bridge.Permission {
@@ -141,6 +177,7 @@ func (e *Engine) applyMembers(ctx context.Context, j *albumJob, actual map[strin
 			}
 			if dbErr := errorExec(`UPDATE memberships SET error_code=?
 				WHERE account_id=? AND scope=? AND node_id=?`, errorCode(settleErr), e.opts.AccountID, j.scope, m.id); dbErr != nil {
+				rollbackErrors()
 				return errors.New("storage_unavailable")
 			}
 			if firstErr == nil {
