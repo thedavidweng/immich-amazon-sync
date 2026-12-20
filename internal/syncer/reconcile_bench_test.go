@@ -1,0 +1,188 @@
+package syncer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
+)
+
+// reconcileBenchTarget is an in-memory target with a small deterministic
+// latency per remote call, so wall-clock benchmarks measure the caller's
+// serialization rather than scheduler noise.
+type reconcileBenchTarget struct {
+	bridge.Target
+	mu      sync.Mutex
+	latency time.Duration
+	members map[string]bool
+	favs    map[string]bool
+	trashed int
+}
+
+func (t *reconcileBenchTarget) pause() {
+	if t.latency > 0 {
+		time.Sleep(t.latency)
+	}
+}
+
+func (t *reconcileBenchTarget) AlbumMembers(context.Context, string) ([]string, error) {
+	t.pause()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	members := make([]string, 0, len(t.members))
+	for id := range t.members {
+		members = append(members, id)
+	}
+	slices.Sort(members)
+	return members, nil
+}
+
+func (t *reconcileBenchTarget) AddMembers(_ context.Context, _ string, nodes []string) error {
+	t.pause()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, id := range nodes {
+		t.members[id] = true
+	}
+	return nil
+}
+
+func (t *reconcileBenchTarget) RemoveMembers(_ context.Context, _ string, nodes []string) error {
+	t.pause()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, id := range nodes {
+		delete(t.members, id)
+	}
+	return nil
+}
+
+func (t *reconcileBenchTarget) ReadFavorite(_ context.Context, _ bridge.Content, id string) (bool, error) {
+	t.pause()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.favs[id], nil
+}
+
+func (t *reconcileBenchTarget) SetFavorite(_ context.Context, _ bridge.Content, id string, favorite bool) error {
+	t.pause()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.favs[id] = favorite
+	return nil
+}
+
+func (t *reconcileBenchTarget) Trash(_ context.Context, _ bridge.Content, _ string) error {
+	t.pause()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.trashed++
+	return nil
+}
+
+func reconcileBenchEngine(store *Store, target *reconcileBenchTarget) *Engine {
+	return &Engine{store: store, target: target,
+		opts: Options{AccountID: "account", Now: time.Now, MaxAttempts: 5}}
+}
+
+func BenchmarkApplyMembers200(b *testing.B) {
+	store := benchStore(b)
+	const count = 200
+	if _, err := store.db.Exec(`INSERT INTO rules(account_id,scope,album_id) VALUES('account','album:scope','album');
+		INSERT INTO albums(account_id,scope) VALUES('account','album:scope')`); err != nil {
+		b.Fatal(err)
+	}
+	tx, err := store.db.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO memberships(account_id,scope,node_id,owned,state)
+		VALUES('account','album:scope',?,1,'add')`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range count {
+		if _, err := stmt.Exec(fmt.Sprintf("node-%05d", i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := errors.Join(stmt.Close(), tx.Commit()); err != nil {
+		b.Fatal(err)
+	}
+	target := &reconcileBenchTarget{latency: time.Millisecond, members: map[string]bool{}}
+	e := reconcileBenchEngine(store, target)
+	j := &albumJob{scope: "album:scope", target: "album", generation: 1, baseline: count, complete: true}
+	actual := map[string]bool{}
+	ctx := context.Background()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		if _, err := store.db.Exec(`UPDATE memberships SET state='add',error_code=''`); err != nil {
+			b.Fatal(err)
+		}
+		target.mu.Lock()
+		target.members = map[string]bool{}
+		target.mu.Unlock()
+		b.StartTimer()
+		if err := e.applyMembers(ctx, j, actual); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSweepFavorites64(b *testing.B) {
+	store := benchStore(b)
+	const count = 64
+	tx, err := store.db.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	assetStmt, err := tx.Prepare(`INSERT INTO assets(account_id,id,metadata,state,md5,sha1,size,node_id,favorite)
+		VALUES('account',?,?,?,?,?,?,?,1)`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	favStmt, err := tx.Prepare(`INSERT INTO favorites(account_id,node_id,desired,state)
+		VALUES('account',?,1,'pending')`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range count {
+		id := fmt.Sprintf("node-%05d", i)
+		asset := fmt.Sprintf("asset-%05d", i)
+		if _, err := assetStmt.Exec(asset, `{"id":"`+asset+`","name":"`+asset+`.jpg","mimeType":"image/jpeg"}`,
+			"confirmed", fmt.Sprintf("md5-%05d", i), "sha", int64(100+i), id); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := favStmt.Exec(id); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := errors.Join(assetStmt.Close(), favStmt.Close(), tx.Commit()); err != nil {
+		b.Fatal(err)
+	}
+	target := &reconcileBenchTarget{latency: time.Millisecond, favs: map[string]bool{}}
+	e := reconcileBenchEngine(store, target)
+	e.opts.Favorites = "mirror"
+	ctx := context.Background()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		if _, err := store.db.Exec(`UPDATE favorites SET state='pending',applied=0,observed=0,
+			attempts=0,next_at=0,error_code=''`); err != nil {
+			b.Fatal(err)
+		}
+		target.mu.Lock()
+		target.favs = map[string]bool{}
+		target.mu.Unlock()
+		b.StartTimer()
+		if err := e.sweepFavorites(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
