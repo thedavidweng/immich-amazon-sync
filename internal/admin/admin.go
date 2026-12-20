@@ -39,12 +39,22 @@ type WorkflowLog struct {
 	Last              string
 }
 
+// AccountStatus is one configured account's durable status and the finite
+// outcome code of reading it.
+type AccountStatus struct {
+	Status syncer.Status
+	Code   string
+}
+
 // Backend keeps account state and cloud access in the service runtime.
 type Backend interface {
 	Config() config.Config
 	Save(config.Config) error
 	Albums(context.Context, config.Account) ([]bridge.Album, error)
 	Status(context.Context, string) (syncer.Status, error)
+	// Statuses reads every configured account in one consolidated report, so a
+	// dashboard request costs one ledger pass instead of one per account.
+	Statuses(context.Context) (map[string]AccountStatus, error)
 	Pause(context.Context, string, bool) error
 	Retry(context.Context, string) error
 	Diagnose(context.Context, string) ([]Diagnostic, error)
@@ -58,28 +68,13 @@ type Options struct {
 	Writable       bool
 }
 
-type session struct {
-	CSRF          string
-	Credential    [32]byte
-	Authenticated bool
-	Expires       time.Time
-}
-
-type attempt struct {
-	Count int
-	Until time.Time
-}
-
 type dashboard struct {
 	backend  Backend
 	options  Options
 	mux      *http.ServeMux
 	pages    *template.Template
 	edits    sync.Mutex
-	mu       sync.Mutex
-	sessions map[string]session
-	attempts map[string]attempt
-	issuance map[string]attempt
+	sessions *sessionStore
 }
 
 const cookieName = "immich_admin"
@@ -98,8 +93,7 @@ func New(backend Backend, options Options) (http.Handler, error) {
 	d := &dashboard{
 		backend: backend, options: options, mux: http.NewServeMux(),
 		pages:    parsePages(),
-		sessions: make(map[string]session), attempts: make(map[string]attempt),
-		issuance: make(map[string]attempt),
+		sessions: newSessionStore(),
 	}
 	d.mux.HandleFunc("GET /login", d.loginPage)
 	d.mux.HandleFunc("POST /login", d.login)
@@ -162,52 +156,9 @@ func (d *dashboard) issue(w http.ResponseWriter, r *http.Request, previous *sess
 		Authenticated: authenticated, Expires: time.Now().Add(lifetime),
 	}
 	key := randomToken()
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	now := time.Now()
-	for key, existing := range d.sessions {
-		if !existing.Expires.After(now) || existing.Credential != digest {
-			delete(d.sessions, key)
-		}
+	if err := d.sessions.issueLocked(entry, key, r); err != nil {
+		return session{}, err
 	}
-	if !authenticated {
-		for host, value := range d.issuance {
-			if !value.Until.After(now) {
-				delete(d.issuance, host)
-			}
-		}
-		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		issued := d.issuance[host]
-		if issued.Count >= 5 || (issued.Count == 0 && len(d.issuance) >= 1024) {
-			return session{}, errors.New("login_rate_limited")
-		}
-		if issued.Count == 0 {
-			issued.Until = now.Add(time.Minute)
-		}
-		issued.Count++
-		d.issuance[host] = issued
-	}
-	if old, err := r.Cookie(cookieName); err == nil {
-		delete(d.sessions, old.Value)
-	}
-	anonymous, oldest := 0, ""
-	var earliest time.Time
-	for key, existing := range d.sessions {
-		if !existing.Authenticated {
-			anonymous++
-			if oldest == "" || existing.Expires.Before(earliest) {
-				oldest, earliest = key, existing.Expires
-			}
-		}
-	}
-	// Anonymous entries have their own cap and can only displace anonymous state.
-	if len(d.sessions) >= 256 || (!authenticated && anonymous >= 128) {
-		if oldest == "" {
-			return session{}, errors.New("session_capacity")
-		}
-		delete(d.sessions, oldest)
-	}
-	d.sessions[key] = entry
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Value: key, Path: "/", HttpOnly: true, Secure: r.TLS != nil,
 		SameSite: http.SameSiteStrictMode, MaxAge: int(lifetime.Seconds()), Expires: entry.Expires,
@@ -220,17 +171,13 @@ func (d *dashboard) current(r *http.Request) (session, bool) {
 	if err != nil {
 		return session{}, false
 	}
-	d.mu.Lock()
-	entry, ok := d.sessions[cookie.Value]
-	d.mu.Unlock()
+	entry, ok := d.sessions.get(cookie.Value)
 	if !ok {
 		return session{}, false
 	}
 	credential, err := config.ReadSecret(d.options.CredentialFile)
 	if err != nil || !entry.Expires.After(time.Now()) || entry.Credential != sha256.Sum256([]byte(credential)) {
-		d.mu.Lock()
-		delete(d.sessions, cookie.Value)
-		d.mu.Unlock()
+		d.sessions.delete(cookie.Value)
 		return session{}, false
 	}
 	return entry, true
@@ -332,26 +279,11 @@ func (d *dashboard) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
-	d.mu.Lock()
-	now := time.Now()
-	for address, value := range d.attempts {
-		if !value.Until.After(now) {
-			delete(d.attempts, address)
-		}
-	}
-	attempts := d.attempts[host]
-	if attempts.Count >= 5 || len(d.attempts) >= 1024 {
-		d.mu.Unlock()
+	if !d.sessions.admitAttempt(host, time.Now()) {
 		w.Header().Set("Retry-After", "60")
 		d.fail(w, http.StatusTooManyRequests, "login_rate_limited")
 		return
 	}
-	if attempts.Count == 0 {
-		attempts.Until = now.Add(time.Minute)
-	}
-	attempts.Count++
-	d.attempts[host] = attempts
-	d.mu.Unlock()
 	candidate := sha256.Sum256([]byte(r.PostForm.Get("password")))
 	if subtle.ConstantTimeCompare(candidate[:], entry.Credential[:]) != 1 {
 		d.fail(w, http.StatusUnauthorized, "authentication_required")
@@ -361,9 +293,7 @@ func (d *dashboard) login(w http.ResponseWriter, r *http.Request) {
 		d.fail(w, http.StatusServiceUnavailable, "session_unavailable")
 		return
 	}
-	d.mu.Lock()
-	delete(d.attempts, host)
-	d.mu.Unlock()
+	d.sessions.clearAttempts(host)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -373,9 +303,7 @@ func (d *dashboard) logout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cookie, _ := r.Cookie(cookieName)
-	d.mu.Lock()
-	delete(d.sessions, cookie.Value)
-	d.mu.Unlock()
+	d.sessions.delete(cookie.Value)
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName, Path: "/", MaxAge: -1, HttpOnly: true,
 		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode,
@@ -389,10 +317,18 @@ func (d *dashboard) index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := overview{CSRF: entry.CSRF, Writable: d.options.Writable}
+	statuses, err := d.backend.Statuses(r.Context())
+	if err != nil {
+		d.fail(w, http.StatusServiceUnavailable, d.backend.Code(err))
+		return
+	}
 	for _, account := range d.backend.Config().Accounts {
-		status, err := d.backend.Status(r.Context(), account.ID)
+		result, ok := statuses[account.ID]
+		if !ok {
+			result = AccountStatus{Code: "account_not_found"}
+		}
 		view.Accounts = append(view.Accounts, accountView{
-			Account: account, Policy: account.Policy(), Status: status, Code: d.backend.Code(err),
+			Account: account, Policy: account.Policy(), Status: result.Status, Code: result.Code,
 		})
 	}
 	view.Orphans, _ = d.backend.OrphanWorkflows(r.Context())

@@ -32,8 +32,15 @@ func (b *logBackend) Albums(context.Context, config.Account) ([]bridge.Album, er
 	return nil, nil
 }
 func (b *logBackend) Status(context.Context, string) (syncer.Status, error) { return b.status, nil }
-func (b *logBackend) Pause(context.Context, string, bool) error             { return nil }
-func (b *logBackend) Retry(context.Context, string) error                   { return nil }
+func (b *logBackend) Statuses(_ context.Context) (map[string]admin.AccountStatus, error) {
+	out := make(map[string]admin.AccountStatus, len(b.cfg.Accounts))
+	for _, account := range b.cfg.Accounts {
+		out[account.ID] = admin.AccountStatus{Status: b.status, Code: "ok"}
+	}
+	return out, nil
+}
+func (b *logBackend) Pause(context.Context, string, bool) error { return nil }
+func (b *logBackend) Retry(context.Context, string) error       { return nil }
 func (b *logBackend) Diagnose(context.Context, string) ([]admin.Diagnostic, error) {
 	return nil, nil
 }
