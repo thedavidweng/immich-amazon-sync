@@ -356,7 +356,7 @@ func BenchmarkChangeMembersVerify64(b *testing.B) {
 	}
 	sdk, err := aphotos.NewClient(aphotos.Options{
 		Region: aphotos.RegionUS, Cookies: cookies, DriveURL: srv.URL, UploadURL: srv.URL + "/upload",
-		DisableRetries: true,
+		DisableRetries: true, MaxMetadataConcurrency: 8, MaxUploadConcurrency: 8,
 	})
 	if err != nil {
 		b.Fatal(err)
