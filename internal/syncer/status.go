@@ -2,8 +2,6 @@ package syncer
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"time"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/window"
@@ -83,102 +81,31 @@ type Status struct {
 func (e *Engine) summary(ctx context.Context) (Status, error) {
 	st := Status{Errors: map[string]int{}, Exclusions: map[string]int{}, BytesPerSecond: e.opts.BytesPerSecond,
 		MaxAttempts: e.opts.MaxAttempts, RetryMaxDelayMS: e.opts.RetryMaxDelay.Milliseconds()}
-	var reason, code string
-	var last *string
-	err := e.store.db.QueryRowContext(ctx, "SELECT pause_reason,last_success,error_code FROM accounts WHERE id=?",
-		e.opts.AccountID).Scan(&reason, &last, &code)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return st, errors.New("storage_unavailable")
-	}
-	st.Paused = reason != ""
-	st.PauseReason = reason
-	if last != nil {
-		t, err := time.Parse(time.RFC3339Nano, *last)
-		if err != nil {
-			return st, errors.New("storage_unavailable")
-		}
-		st.LastSuccess = &t
-	}
-	if code != "" {
-		st.Errors[code]++
-	}
-	rows, err := e.store.db.QueryContext(ctx, "SELECT state,error_code,count(*) FROM assets WHERE account_id=? GROUP BY state,error_code", e.opts.AccountID)
+	core, err := statusQueryCore(ctx, e.store.db, e.opts.AccountID)
 	if err != nil {
-		return st, errors.New("storage_unavailable")
+		return st, err
 	}
-	for rows.Next() {
-		var state, code string
-		var count int
-		if err = rows.Scan(&state, &code, &count); err != nil {
-			break
-		}
-		switch state {
-		case "pending":
-			st.Pending += count
-		case "staged":
-			st.Staged += count
-		case "running":
-			st.Running += count
-		case "unconfirmed":
-			st.Unconfirmed += count
-		case "confirmed":
-			st.Confirmed += count
-		case "failed":
-			st.Failed += count
-		case "blocked":
-			st.Blocked += count
-		case "skipped":
-			st.Skipped += count
-		case "deferred":
-			st.Deferred += count
-		case "existing":
-			st.Existing += count
-		case "delete_pending":
-			st.DeletePending += count
-		case "deleted":
-			st.Deleted += count
-		}
-		if code != "" && state != "skipped" {
-			st.Errors[code] += count
-		}
+	if err := statusApplyCore(&st, core); err != nil {
+		return st, err
 	}
-	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
-		return st, errors.New("storage_unavailable")
+	usage, err := statusUsageFromCore(core, e.opts.VideoUsageThresholdBytes, e.opts.HoldVideosAtThreshold)
+	if err != nil {
+		return st, err
 	}
+	st.Usage = usage
+	assets, err := statusQueryAssets(ctx, e.store.db, e.opts.AccountID)
+	if err != nil {
+		return st, err
+	}
+	statusApplyAssets(&st, assets)
 	st.FavoritesMode = e.favoriteMode()
 	st.FavoritesAuthority = e.favoriteAuthority()
-	err = e.store.db.QueryRowContext(ctx, `SELECT
-		coalesce(sum(desired=1),0),
-		coalesce(sum(observed=1),0),
-		coalesce(sum(state='pending' AND `+favoriteEligibleSQL+`),0),
-		coalesce(sum(state='applied'),0),
-		coalesce(sum(state='preserved'),0),
-		coalesce(sum(state='failed' AND `+favoriteEligibleSQL+`),0),
-		coalesce(sum(state='uncertain' AND `+favoriteEligibleSQL+`),0),
-		coalesce(sum(state='unknown'),0),
-		coalesce(sum(state='conflict'),0)
-		FROM favorites WHERE account_id=?`, e.opts.AccountID).
-		Scan(&st.FavoritesDesired, &st.FavoritesObserved, &st.FavoritesPending, &st.FavoritesApplied,
-			&st.FavoritesPreserved, &st.FavoritesFailed, &st.FavoritesUncertain, &st.FavoritesUnknown,
-			&st.FavoritesConflict)
+	err = statusQueryFavorites(ctx, e.store.db, e.opts.AccountID,
+		&st.FavoritesDesired, &st.FavoritesObserved, &st.FavoritesPending, &st.FavoritesApplied,
+		&st.FavoritesPreserved, &st.FavoritesFailed, &st.FavoritesUncertain, &st.FavoritesUnknown,
+		&st.FavoritesConflict)
 	if err != nil {
-		return st, errors.New("storage_unavailable")
-	}
-	rows, err = e.store.db.QueryContext(ctx, `SELECT exclusion,count(*) FROM assets
-		WHERE account_id=? AND state='skipped' AND exclusion!='' GROUP BY exclusion`, e.opts.AccountID)
-	if err != nil {
-		return st, errors.New("storage_unavailable")
-	}
-	for rows.Next() {
-		var reason string
-		var count int
-		if err = rows.Scan(&reason, &count); err != nil {
-			break
-		}
-		st.Exclusions[reason] += count
-	}
-	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
-		return st, errors.New("storage_unavailable")
+		return st, err
 	}
 	return st, nil
 }
@@ -188,142 +115,49 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return st, err
 	}
-	usage, err := e.usageStatus(ctx)
-	if err != nil {
-		return st, err
-	}
-	videoHold := usage.VideoHold
+	videoHold := st.Usage.VideoHold
 	st.CaptureDate = e.opts.CaptureDate
 	st.Direct = e.store.directCounters(e.opts.AccountID)
 	st.LivePhotoMode = string(e.opts.LivePhotoMode)
-	if e.pairsOn() {
-		err = e.store.db.QueryRowContext(ctx, `SELECT coalesce(sum(state='complete'),0),
-			coalesce(sum(state='incomplete'),0) FROM live_pairs WHERE account_id=?`,
-			e.opts.AccountID).Scan(&st.PairsComplete, &st.PairsIncomplete)
-		if err != nil {
-			return st, errors.New("storage_unavailable")
-		}
-		if st.PairsIncomplete > 0 {
-			// An incomplete pair is not a full Live Photo backup. It is a
-			// reported condition, not a media failure and not retryable work.
-			st.Errors[pairIncomplete] = st.PairsIncomplete
-		}
-	}
-	err = e.store.db.QueryRowContext(ctx, "SELECT count(*) FROM rules WHERE account_id=? AND active=1 AND complete=0",
-		e.opts.AccountID).Scan(&st.Scanning)
-	if err != nil {
-		return st, errors.New("storage_unavailable")
-	}
 	st.AlbumSyncMode = string(e.opts.AlbumSyncMode)
-	if e.mirrorsAlbums() {
-		err = e.store.db.QueryRowContext(ctx, `SELECT
-			coalesce(sum(a.target_id IS NULL OR a.target_id='' OR a.complete_generation!=r.generation OR a.applied_name!=r.name),0),
-			coalesce(sum(a.state IN ('creating','unconfirmed')),0),
-			coalesce(sum(a.error_code!=''),0)
-			FROM rules r LEFT JOIN albums a ON r.account_id=a.account_id AND r.scope=a.scope
-			WHERE r.account_id=? AND r.active=1 AND r.album_id!=''`, e.opts.AccountID).
-			Scan(&st.AlbumsPending, &st.AlbumsUnconfirmed, &st.AlbumsFailed)
-		if err != nil {
-			return st, errors.New("storage_unavailable")
-		}
-		err = e.store.db.QueryRowContext(ctx, `SELECT coalesce(sum(m.state NOT IN ('present','absent')),0),
-			coalesce(sum(m.state IN ('unconfirmed_add','unconfirmed_remove')),0),
-			coalesce(sum(m.error_code!=''),0)
-			FROM memberships m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
-			WHERE m.account_id=? AND r.active=1`, e.opts.AccountID).
-			Scan(&st.AssociationsPending, &st.AssociationsUnconfirmed, &st.AssociationsFailed)
-		if err != nil {
-			return st, errors.New("storage_unavailable")
-		}
-		err = e.store.db.QueryRowContext(ctx, `SELECT
-			(SELECT count(*) FROM rules WHERE account_id=? AND active=1 AND album_id!=''),
-			(SELECT count(*) FROM rules WHERE account_id=? AND album_id!='' AND discovered=0)`,
-			e.opts.AccountID, e.opts.AccountID).Scan(&st.AlbumsActive, &st.AlbumsInaccessible)
-		if err != nil {
-			return st, errors.New("storage_unavailable")
-		}
-	}
-	if err = e.store.db.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(error_code!=''),0) FROM hints WHERE account_id=?`,
-		e.opts.AccountID).Scan(&st.EventsPending, &st.EventsFailed); err != nil {
-		return st, errors.New("storage_unavailable")
-	}
-	err = e.store.db.QueryRowContext(ctx, "SELECT state,error_code FROM workflows WHERE account_id=?",
-		e.opts.AccountID).Scan(&st.Workflow, &st.WorkflowCode)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return st, errors.New("storage_unavailable")
-	}
-	var watermark string
-	err = e.store.db.QueryRowContext(ctx, "SELECT active,watermark FROM incremental WHERE account_id=?", e.opts.AccountID).
-		Scan(&st.IncrementalScanning, &watermark)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return st, errors.New("storage_unavailable")
-	}
-	if watermark != "" {
-		t, err := time.Parse(time.RFC3339Nano, watermark)
-		if err != nil {
-			return st, errors.New("storage_unavailable")
-		}
-		st.LastIncremental = &t
-	}
-	rows, err := e.store.db.QueryContext(ctx, `SELECT error_code,count(*) FROM (
-		SELECT error_code FROM rules WHERE account_id=? AND active=1
-		UNION ALL SELECT error_code FROM hints WHERE account_id=?
-		UNION ALL SELECT error_code FROM incremental WHERE account_id=? AND ?
-		UNION ALL SELECT a.error_code FROM albums a JOIN rules r ON r.account_id=a.account_id AND r.scope=a.scope
-			WHERE a.account_id=? AND r.active=1 AND ?
-		UNION ALL SELECT m.error_code FROM memberships m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
-			WHERE m.account_id=? AND r.active=1 AND ?
-		UNION ALL SELECT error_code FROM rules WHERE account_id=? AND album_id!='' AND discovered=0
-		UNION ALL SELECT error_code FROM favorites WHERE account_id=?) WHERE error_code!='' GROUP BY error_code`,
-		e.opts.AccountID, e.opts.AccountID, e.opts.AccountID, e.opts.Library,
-		e.opts.AccountID, e.mirrorsAlbums(), e.opts.AccountID, e.mirrorsAlbums(), e.opts.AccountID,
-		e.opts.AccountID)
+	values, err := statusQueryCounts(ctx, e.store.db, e)
 	if err != nil {
-		return st, errors.New("storage_unavailable")
+		return st, err
 	}
-	for rows.Next() {
-		var code string
-		var count int
-		if err = rows.Scan(&code, &count); err != nil {
-			break
-		}
-		st.Errors[code] += count
+	counts := statusMapCounts(values, e.pairsOn(), e.mirrorsAlbums())
+	st.Scanning = counts.Scanning
+	st.EventsPending = counts.EventsPending
+	st.EventsFailed = counts.EventsFailed
+	st.PairsComplete = counts.PairsComplete
+	st.PairsIncomplete = counts.PairsIncomplete
+	if e.pairsOn() && st.PairsIncomplete > 0 {
+		// An incomplete pair is not a full Live Photo backup. It is a
+		// reported condition, not a media failure and not retryable work.
+		st.Errors[pairIncomplete] = st.PairsIncomplete
 	}
-	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
-		return st, errors.New("storage_unavailable")
+	st.AlbumsPending = counts.AlbumsPending
+	st.AlbumsUnconfirmed = counts.AlbumsUnconfirmed
+	st.AlbumsFailed = counts.AlbumsFailed
+	st.AssociationsPending = counts.AssocPending
+	st.AssociationsUnconfirmed = counts.AssocUnconfirmed
+	st.AssociationsFailed = counts.AssocFailed
+	st.AlbumsActive = counts.AlbumsActive
+	st.AlbumsInaccessible = counts.AlbumsInaccessible
+	codes, err := statusQueryErrorCodes(ctx, e.store.db, e)
+	if err != nil {
+		return st, err
+	}
+	for _, row := range codes {
+		st.Errors[row.Code] += row.Count
 	}
 	now := e.opts.Now()
 	nowMillis := now.UnixMilli()
 	window := e.currentWindow()
 	windowOpen := window == nil || window.Open(now)
-	var uploadDue, reconcileDue int
-	err = e.store.db.QueryRowContext(ctx, `SELECT
-		coalesce(sum(state IN ('pending','staged','failed')
-			AND `+videoHoldSQL+`),0),
-		coalesce(sum(state='unconfirmed'),0)
-		FROM assets a WHERE account_id=? AND `+e.attemptLimit("")+` AND next_at<=?
-		AND error_code!='source_changed' AND `+e.eligibleSQL(),
-		videoHold, e.opts.AccountID, nowMillis).Scan(&uploadDue, &reconcileDue)
+	eligible := counts.EligibleRules > 0
+	uploadDue, reconcileDue, otherDue, err := statusQueryDue(ctx, e.store.db, e, videoHold, nowMillis, eligible)
 	if err != nil {
-		return st, errors.New("storage_unavailable")
-	}
-	var otherDue int
-	err = e.store.db.QueryRowContext(ctx, `SELECT
-		(SELECT count(*) FROM rules WHERE account_id=? AND active=1 AND complete=0 AND (error_code='' OR (`+e.attemptLimit("")+` AND next_at<=?)))+
-		(SELECT count(*) FROM hints WHERE account_id=? AND `+e.attemptLimit("")+` AND next_at<=?)+
-		(SELECT count(*) FROM incremental WHERE account_id=? AND active=1 AND error_code='')+
-		(SELECT count(*) FROM assets WHERE account_id=? AND state='delete_pending' AND next_at<=?)+
-		(SELECT count(*) FROM albums a JOIN rules r ON r.account_id=a.account_id AND r.scope=a.scope
-		 WHERE a.account_id=? AND ? AND r.active=1 AND r.complete=1 AND a.state NOT IN ('creating','unconfirmed')
-		 AND a.error_code!='' AND `+e.attemptLimit("a.")+` AND a.next_at<=?)+
-		(SELECT count(*) FROM favorites WHERE account_id=? AND ? AND state IN ('pending','failed','uncertain')
-		 AND `+e.attemptLimit("")+` AND next_at<=? AND `+favoriteEligibleSQL+`)`,
-		e.opts.AccountID, nowMillis, e.opts.AccountID, nowMillis, e.opts.AccountID,
-		e.opts.AccountID, nowMillis,
-		e.opts.AccountID, e.mirrorsAlbums(), nowMillis,
-		e.opts.AccountID, e.favoritesOn(), nowMillis).Scan(&otherDue)
-	if err != nil {
-		return st, errors.New("storage_unavailable")
+		return st, err
 	}
 	due := otherDue + reconcileDue
 	if windowOpen {
@@ -333,30 +167,15 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 		st.Deferred += uploadDue
 	}
 	st.WorkRemaining = due > 0 && !st.Paused
-	var next *int64
-	err = e.store.db.QueryRowContext(ctx, `SELECT min(next_at) FROM (
-		SELECT next_at FROM assets a WHERE account_id=? AND state IN ('failed','unconfirmed')
-			AND `+e.attemptLimit("")+` AND error_code!='source_changed'
-			AND (state='unconfirmed' OR `+videoHoldSQL+`) AND `+e.eligibleSQL()+`
-		UNION ALL SELECT next_at FROM hints WHERE account_id=? AND `+e.attemptLimit("")+`
-		UNION ALL SELECT next_at FROM assets WHERE account_id=? AND state='delete_pending'
-		UNION ALL SELECT next_at FROM rules WHERE account_id=? AND active=1 AND complete=0 AND `+e.attemptLimit("")+`
-		UNION ALL SELECT a.next_at FROM albums a JOIN rules r ON r.account_id=a.account_id AND r.scope=a.scope
-			WHERE a.account_id=? AND ? AND r.active=1 AND `+e.attemptLimit("a.")+` AND a.error_code!=''
-			AND a.state NOT IN ('creating','unconfirmed')
-		UNION ALL SELECT next_at FROM favorites WHERE account_id=? AND ? AND state IN ('pending','failed','uncertain')
-			AND `+e.attemptLimit("")+` AND `+favoriteEligibleSQL+`) WHERE next_at>?`,
-		e.opts.AccountID, videoHold, e.opts.AccountID, e.opts.AccountID, e.opts.AccountID,
-		e.opts.AccountID, e.mirrorsAlbums(), e.opts.AccountID, e.favoritesOn(), nowMillis).Scan(&next)
+	next, err := statusQueryNextAttempt(ctx, e.store.db, e, videoHold, nowMillis, eligible)
 	if err != nil {
-		return st, errors.New("storage_unavailable")
+		return st, err
 	}
 	if next != nil && !st.Paused {
 		t := time.UnixMilli(*next)
 		st.NextAttempt = &t
 	}
-	st.Usage = usage
-	if usage.QuotaHold {
+	if st.Usage.QuotaHold {
 		// No upload can dispatch until a later full pass clears the hold.
 		st.WorkRemaining = false
 		st.NextAttempt = nil

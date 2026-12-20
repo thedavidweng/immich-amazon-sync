@@ -121,6 +121,25 @@ func (b *adminBackend) Albums(ctx context.Context, account config.Account) ([]br
 	return source.Albums(ctx)
 }
 
+// Statuses builds one consolidated status report per request and keys it back
+// to the configured account IDs, so the dashboard never re-reads the ledger
+// once per account.
+func (b *adminBackend) Statuses(ctx context.Context) (map[string]admin.AccountStatus, error) {
+	cfg := b.Config()
+	report, err := b.StatusReport(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]admin.AccountStatus, len(report.Accounts))
+	for i, result := range report.Accounts {
+		if i >= len(cfg.Accounts) {
+			break
+		}
+		out[cfg.Accounts[i].ID] = admin.AccountStatus{Status: result.Status, Code: result.Code}
+	}
+	return out, nil
+}
+
 func (b *adminBackend) Diagnose(ctx context.Context, id string) ([]admin.Diagnostic, error) {
 	report, err := b.Doctor(ctx, id)
 	checks := []admin.Diagnostic{{Name: report.Storage.Name, Code: report.Storage.Code}}
