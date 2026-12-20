@@ -144,4 +144,3 @@ func (e *Engine) mirrorAlbum(ctx context.Context, j *albumJob) error {
 	}
 	return nil
 }
-

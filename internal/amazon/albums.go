@@ -122,4 +122,3 @@ func (c *Client) AlbumMembers(ctx context.Context, id string) ([]string, error) 
 		offset = page.NextOffset
 	}
 }
-

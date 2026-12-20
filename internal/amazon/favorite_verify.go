@@ -79,4 +79,3 @@ func favoritePresent(n *aphotos.Node) (settings, field bool) {
 	_, field = envelope.Settings["favorite"]
 	return true, field
 }
-

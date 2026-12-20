@@ -297,13 +297,13 @@ func (e *Engine) favoriteConflicts(ctx context.Context) (int, error) {
 // Remote verification and mutation happen in the parallel phase; only the
 // outcome is written, in input order, inside one batch transaction.
 type reconcileFavoriteOutcome struct {
-	item           pendingFavorite
-	write          bool
-	settle         bool
-	observed       bool
-	applied        bool
-	state          string
-	err            error
+	item     pendingFavorite
+	write    bool
+	settle   bool
+	observed bool
+	applied  bool
+	state    string
+	err      error
 }
 
 // reconcileFavoriteRemote reconciles one node from an authoritative read.

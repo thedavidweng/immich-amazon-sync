@@ -46,4 +46,3 @@ func (c *Client) Trash(ctx context.Context, content bridge.Content, nodeID strin
 	}
 	return nil
 }
-

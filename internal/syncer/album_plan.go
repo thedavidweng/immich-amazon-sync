@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-
 )
 
 func (e *Engine) desiredMembers(ctx context.Context, j *albumJob) ([]string, error) {
@@ -42,7 +41,6 @@ func reconcileJSONSet(ids []string) (string, error) {
 	}
 	return string(encoded), nil
 }
-
 
 // planMembers derives durable membership intent in one transaction. The
 // removal guard is evaluated before any write, so an oversized removal can
@@ -157,4 +155,3 @@ func (e *Engine) planWriteBatch(ctx context.Context, tx *sql.Tx, j *albumJob, de
 	}
 	return nil
 }
-
