@@ -3,7 +3,6 @@ package syncer
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
@@ -120,19 +119,29 @@ func (e *Engine) resolveHint(ctx context.Context, id string, priority, version i
 			matches = append(matches, found{scope, a})
 		}
 	}
+	if err := e.ingestPrewarm(ctx); err != nil {
+		return errors.New("storage_unavailable")
+	}
 	tx, err := e.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
 	defer func() { _ = tx.Rollback() }()
+	unique := make([]bridge.Asset, 0, len(matches))
+	seenAssets := make(map[string]bool, len(matches))
 	for _, f := range matches {
-		metadata, err := json.Marshal(f.asset)
-		if err != nil {
+		if !seenAssets[f.asset.ID] {
+			seenAssets[f.asset.ID] = true
+			unique = append(unique, f.asset)
+		}
+	}
+	if err = e.ingestBatch(ctx, tx, unique); err != nil {
+		if errorCode(err) == bridge.Protocol {
 			return errors.New(bridge.Protocol)
 		}
-		if err = e.discover(ctx, tx, f.asset, string(metadata)); err != nil {
-			return errors.New("storage_unavailable")
-		}
+		return errors.New("storage_unavailable")
+	}
+	for _, f := range matches {
 		_, err = tx.ExecContext(ctx, `INSERT INTO signals(account_id,scope,asset_id,generation)
 			SELECT account_id,scope,?,generation FROM rules WHERE account_id=? AND scope=? AND active=1
 			ON CONFLICT(account_id,scope,asset_id) DO UPDATE SET generation=excluded.generation`,
@@ -140,10 +149,9 @@ func (e *Engine) resolveHint(ctx context.Context, id string, priority, version i
 		if err != nil {
 			return errors.New("storage_unavailable")
 		}
-		if _, err = tx.ExecContext(ctx, "UPDATE assets SET priority=max(priority,?) WHERE account_id=? AND id=?",
-			priority, e.opts.AccountID, id); err != nil {
-			return errors.New("storage_unavailable")
-		}
+	}
+	if err = e.ingestPriorityBatch(ctx, tx, unique, priority); err != nil {
+		return errors.New("storage_unavailable")
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM hints WHERE account_id=? AND asset_id=? AND version=?",
 		e.opts.AccountID, id, version); err != nil {
