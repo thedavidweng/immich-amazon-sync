@@ -216,13 +216,10 @@ func (e *Engine) sweepFavorites(ctx context.Context) error {
 	if err := e.auditFavorites(ctx); err != nil {
 		return err
 	}
-	for _, item := range due {
-		if ctx.Err() != nil {
-			return errors.New("canceled")
-		}
-		if err := e.applyFavorite(ctx, item); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	// Independent nodes reconcile concurrently; every outcome is attributed
+	// to its own row and the first error in due order is returned.
+	if err := e.reconcileApplyFavorites(ctx, due); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	return firstErr
 }
@@ -268,16 +265,7 @@ func (e *Engine) auditFavorites(ctx context.Context) error {
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
-	var firstErr error
-	for _, item := range due {
-		if ctx.Err() != nil {
-			return errors.New("canceled")
-		}
-		if err := e.applyFavorite(ctx, item); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return e.reconcileApplyFavorites(ctx, due)
 }
 
 func scanFavorites(rows *sql.Rows) ([]pendingFavorite, error) {
@@ -305,42 +293,141 @@ func (e *Engine) favoriteConflicts(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-// applyFavorite reconciles one node from an authoritative read. Authority for
-// an unstar is durable: the star must have been applied by this service, or the
-// account must have recorded takeover. A fresh explicit-true read is always
-// required before the mutation, so a stale belief cannot clear a star.
-func (e *Engine) applyFavorite(ctx context.Context, item pendingFavorite) error {
+// reconcileFavoriteOutcome is the durable write one reconciled node earned.
+// Remote verification and mutation happen in the parallel phase; the outcome
+// is a single self-contained UPDATE written as soon as its node finishes.
+type reconcileFavoriteOutcome struct {
+	item     pendingFavorite
+	write    bool
+	settle   bool
+	observed bool
+	applied  bool
+	state    string
+	err      error
+	storeErr error
+}
+
+// reconcileFavoriteRemote reconciles one node from an authoritative read.
+// Authority for an unstar is durable: the star must have been applied by this
+// service, or the account must have recorded takeover. A fresh explicit-true
+// read is always required before the mutation, so a stale belief cannot clear
+// a star.
+func (e *Engine) reconcileFavoriteRemote(ctx context.Context, item pendingFavorite) reconcileFavoriteOutcome {
+	out := reconcileFavoriteOutcome{item: item}
 	content, ok, err := e.favoriteContent(ctx, item.nodeID)
-	if err != nil || !ok {
-		return err
+	if err != nil {
+		out.err = err
+		return out
+	}
+	if !ok {
+		return out
+	}
+	out.write = true
+	settle := func(observed, applied bool, state string) reconcileFavoriteOutcome {
+		out.settle, out.observed, out.applied, out.state = true, observed, applied, state
+		return out
+	}
+	fail := func(err error) reconcileFavoriteOutcome {
+		out.err = err
+		return out
 	}
 	observed, err := readRetry(ctx, func() (bool, error) {
 		return e.target.ReadFavorite(ctx, content, item.nodeID)
 	})
 	if err != nil {
-		return e.favoriteFailed(ctx, item.nodeID, item.attempts, err)
+		return fail(err)
 	}
 	if observed == item.desired {
 		if item.desired {
 			// Ownership is never promoted by a read: a manually starred node
 			// stays outside this service's unstar authority.
-			return e.settleFavorite(ctx, item.nodeID, true, item.applied, favoriteApplied)
+			return settle(true, item.applied, favoriteApplied)
 		}
-		return e.settleFavorite(ctx, item.nodeID, false, false, favoriteNone)
+		return settle(false, false, favoriteNone)
 	}
 	if !item.desired {
 		if !e.opts.FavoriteTakeover && !item.applied {
-			return e.settleFavorite(ctx, item.nodeID, true, false, favoritePreserved)
+			return settle(true, false, favoritePreserved)
 		}
 		if err := e.target.SetFavorite(ctx, content, item.nodeID, false); err != nil {
-			return e.favoriteFailed(ctx, item.nodeID, item.attempts, err)
+			return fail(err)
 		}
-		return e.settleFavorite(ctx, item.nodeID, false, false, favoriteNone)
+		return settle(false, false, favoriteNone)
 	}
 	if err := e.target.SetFavorite(ctx, content, item.nodeID, true); err != nil {
-		return e.favoriteFailed(ctx, item.nodeID, item.attempts, err)
+		return fail(err)
 	}
-	return e.settleFavorite(ctx, item.nodeID, true, true, favoriteApplied)
+	return settle(true, true, favoriteApplied)
+}
+
+// reconcileApplyFavorites runs the remote phase of every due node with
+// bounded concurrency. Each outcome is one self-contained UPDATE persisted
+// the moment its node finishes, so a crash mid-batch loses no ownership a
+// completed mutation already earned. Cancellation never blocks that write.
+func (e *Engine) reconcileApplyFavorites(ctx context.Context, due []pendingFavorite) error {
+	if len(due) == 0 {
+		return nil
+	}
+	errCtx := context.WithoutCancel(ctx)
+	outcomes := reconcileParallelOutcomes(ctx, due, reconcileWorkers,
+		func(ctx context.Context, item pendingFavorite) reconcileFavoriteOutcome {
+			out := e.reconcileFavoriteRemote(ctx, item)
+			if out.write {
+				if err := e.writeFavoriteOutcome(errCtx, out); err != nil {
+					out.storeErr = err
+				}
+			}
+			return out
+		})
+	for _, out := range outcomes {
+		if out.storeErr != nil {
+			return errors.New("storage_unavailable")
+		}
+	}
+	var firstErr error
+	for _, out := range outcomes {
+		if out.err == nil {
+			continue
+		}
+		if firstErr == nil {
+			firstErr = out.err
+		}
+		code := errorCode(out.err)
+		if code == bridge.Authentication || code == bridge.Permission {
+			return e.accountError(ctx, out.err)
+		}
+	}
+	if firstErr != nil {
+		return errors.New(errorCode(firstErr))
+	}
+	return nil
+}
+
+func (e *Engine) writeFavoriteOutcome(ctx context.Context, out reconcileFavoriteOutcome) error {
+	now := e.opts.Now()
+	if out.settle {
+		if _, err := e.store.db.ExecContext(ctx, `UPDATE favorites SET state=?,applied=?,observed=?,
+			attempts=0,next_at=0,error_code='',checked_at=?,updated_at=? WHERE account_id=? AND node_id=?`,
+			out.state, boolInt(out.applied), boolInt(out.observed), now.UnixMilli(),
+			now.UTC().Format(time.RFC3339Nano), e.opts.AccountID, out.item.nodeID); err != nil {
+			return errors.New("storage_unavailable")
+		}
+		return nil
+	}
+	code := errorCode(out.err)
+	state := favoriteFailed
+	switch code {
+	case bridge.FavoriteUnconfirmed, bridge.Unconfirmed, "canceled":
+		state, code = favoriteUncertain, bridge.FavoriteUnconfirmed
+	}
+	attempts := out.item.attempts + 1
+	if _, err := e.store.db.ExecContext(ctx, `UPDATE favorites SET state=?,
+		error_code=?,attempts=?,next_at=?,updated_at=? WHERE account_id=? AND node_id=?`,
+		state, code, attempts, now.Add(e.retryDelay(attempts-1, out.err)).UnixMilli(),
+		now.UTC().Format(time.RFC3339Nano), e.opts.AccountID, out.item.nodeID); err != nil {
+		return errors.New("storage_unavailable")
+	}
+	return nil
 }
 
 // favoriteContent builds the verification evidence from one settled mapping of
@@ -364,41 +451,6 @@ func (e *Engine) favoriteContent(ctx context.Context, nodeID string) (bridge.Con
 		return bridge.Content{}, false, errors.New("storage_unavailable")
 	}
 	return bridge.Content{Name: asset.Name, MIME: asset.MIME, MD5: digest, Size: size, TakenAt: asset.TakenAt, ParentID: e.opts.ParentID}, true, nil
-}
-
-func (e *Engine) settleFavorite(ctx context.Context, nodeID string, observed, applied bool, state string) error {
-	_, err := e.store.db.ExecContext(ctx, `UPDATE favorites SET state=?,applied=?,observed=?,
-		attempts=0,next_at=0,error_code='',checked_at=?,updated_at=? WHERE account_id=? AND node_id=?`,
-		state, boolInt(applied), boolInt(observed), e.opts.Now().UnixMilli(),
-		e.opts.Now().UTC().Format(time.RFC3339Nano), e.opts.AccountID, nodeID)
-	if err != nil {
-		return errors.New("storage_unavailable")
-	}
-	return nil
-}
-
-// favoriteFailed records an independent per-node retry. A mutation or read
-// whose committed state is unknown stays explicitly uncertain instead of
-// becoming a settled failure; other codes keep their finite value.
-func (e *Engine) favoriteFailed(ctx context.Context, nodeID string, attempts int, err error) error {
-	code := errorCode(err)
-	state := favoriteFailed
-	switch code {
-	case bridge.FavoriteUnconfirmed, bridge.Unconfirmed, "canceled":
-		state, code = favoriteUncertain, bridge.FavoriteUnconfirmed
-	}
-	attempts++
-	_, dbErr := e.store.db.ExecContext(context.WithoutCancel(ctx), `UPDATE favorites SET state=?,
-		error_code=?,attempts=?,next_at=?,updated_at=? WHERE account_id=? AND node_id=?`,
-		state, code, attempts, e.opts.Now().Add(e.retryDelay(attempts-1, err)).UnixMilli(),
-		e.opts.Now().UTC().Format(time.RFC3339Nano), e.opts.AccountID, nodeID)
-	if dbErr != nil {
-		return errors.New("storage_unavailable")
-	}
-	if code == bridge.Authentication || code == bridge.Permission {
-		return e.accountError(ctx, err)
-	}
-	return errors.New(code)
 }
 
 func boolInt(value bool) int {

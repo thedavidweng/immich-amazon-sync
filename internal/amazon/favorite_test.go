@@ -2,15 +2,20 @@ package amazon_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thedavidweng/amazon-photos/pkg/aphotos"
+	"github.com/thedavidweng/immich-amazon-sync/internal/amazon"
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
 )
 
@@ -310,5 +315,70 @@ func TestFavoriteFixtureStillLacksMutationProof(t *testing.T) {
 	}
 	if envelope.Settings != nil {
 		t.Fatal("favorite patch fixture now contains a settings field")
+	}
+}
+
+// BenchmarkChangeMembersVerify64 measures the per-member validation wall clock
+// of one album membership change with a small deterministic remote latency.
+func BenchmarkChangeMembersVerify64(b *testing.B) {
+	const count = 64
+	latency := 500 * time.Microsecond
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(latency)
+		switch {
+		case r.URL.Path == "/nodes":
+			_, _ = fmt.Fprint(w, `{"data":[`+rootJSON+`],"count":1}`)
+		case r.URL.Path == "/nodes/album-a" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, albumJSON)
+		case r.URL.Path == "/nodes/root-account-a" && r.Method == http.MethodGet:
+			_, _ = fmt.Fprint(w, rootJSON)
+		case strings.HasPrefix(r.URL.Path, "/nodes/member-") && r.Method == http.MethodGet:
+			id := strings.TrimPrefix(r.URL.Path, "/nodes/")
+			_, _ = fmt.Fprint(w, `{"id":"`+id+`","name":"photo.jpg","kind":"FILE","status":"AVAILABLE",
+				"parents":["root-account-a"],"ownerId":"account-a",
+				"contentProperties":{"md5":"900150983cd24fb0d6963f7d28e17f72","size":3}}`)
+		case r.URL.Path == "/nodes/album-a/children" && r.Method == http.MethodPatch:
+			_, _ = fmt.Fprint(w, `{}`)
+		default:
+			b.Logf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(handler))
+	b.Cleanup(srv.Close)
+	rc, err := aphotos.ResolveRegion(aphotos.RegionUS)
+	if err != nil {
+		b.Fatal(err)
+	}
+	cookies := map[string]string{}
+	for _, key := range rc.RequiredCookies {
+		cookies[key] = "test-secret"
+	}
+	sdk, err := aphotos.NewClient(aphotos.Options{
+		Region: aphotos.RegionUS, Cookies: cookies, DriveURL: srv.URL, UploadURL: srv.URL + "/upload",
+		DisableRetries: true, MaxMetadataConcurrency: 8, MaxUploadConcurrency: 8,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() {
+		if err := sdk.Close(); err != nil {
+			b.Error(err)
+		}
+	})
+	c, err := amazon.NewWithClient(sdk)
+	if err != nil {
+		b.Fatal(err)
+	}
+	members := make([]string, count)
+	for i := range members {
+		members[i] = fmt.Sprintf("member-%05d", i)
+	}
+	ctx := context.Background()
+	b.ResetTimer()
+	for range b.N {
+		if err := c.AddMembers(ctx, "album-a", members); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

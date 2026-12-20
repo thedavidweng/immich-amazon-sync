@@ -122,32 +122,3 @@ func (c *Client) AlbumMembers(ctx context.Context, id string) ([]string, error) 
 		offset = page.NextOffset
 	}
 }
-
-func (c *Client) AddMembers(ctx context.Context, id string, members []string) error {
-	return c.changeMembers(ctx, id, members, true)
-}
-
-func (c *Client) RemoveMembers(ctx context.Context, id string, members []string) error {
-	return c.changeMembers(ctx, id, members, false)
-}
-
-func (c *Client) changeMembers(ctx context.Context, id string, members []string, add bool) error {
-	if _, err := c.album(ctx, id); err != nil {
-		return err
-	}
-	for _, member := range members {
-		if _, err := c.GetNode(ctx, member); err != nil {
-			return err
-		}
-	}
-	if len(members) == 0 {
-		return nil
-	}
-	var err error
-	if add {
-		err = c.sdk.AddAlbumMembers(ctx, id, members)
-	} else {
-		err = c.sdk.RemoveAlbumMembers(ctx, id, members)
-	}
-	return uncertainWrite(err, false)
-}

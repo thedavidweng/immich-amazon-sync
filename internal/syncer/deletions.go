@@ -92,16 +92,17 @@ func (e *Engine) sweepDeletions(ctx context.Context) error {
 		}
 		return errors.New("deletion_guard")
 	}
-	var failed error
-	for _, id := range plan.Assets {
-		if ctx.Err() != nil {
-			return errors.New("canceled")
-		}
-		if err := e.trashAsset(ctx, id); err != nil {
-			failed = err
+	// Independent assets trash concurrently; the first failure in plan order
+	// is returned and every row keeps its own retry state.
+	errs := reconcileParallel(ctx, plan.Assets, reconcileWorkers, func(ctx context.Context, id string) error {
+		return e.trashAsset(ctx, id)
+	})
+	for _, err := range errs {
+		if err != nil {
+			return err
 		}
 	}
-	return failed
+	return nil
 }
 
 // withdrawDeletions cancels every pending intent when propagation is disabled.

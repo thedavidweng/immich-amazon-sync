@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
@@ -14,6 +15,7 @@ import (
 
 type albumTarget struct {
 	*targetFake
+	albumMu    sync.Mutex
 	albums     map[string][]string
 	names      map[string]string
 	creates    int
@@ -150,6 +152,8 @@ func newAlbumTarget() *albumTarget {
 }
 
 func (d *albumTarget) CreateAlbum(_ context.Context, name string) (string, error) {
+	d.albumMu.Lock()
+	defer d.albumMu.Unlock()
 	d.creates++
 	if d.makeErr != nil {
 		return "", d.makeErr
@@ -159,10 +163,14 @@ func (d *albumTarget) CreateAlbum(_ context.Context, name string) (string, error
 	return id, nil
 }
 func (d *albumTarget) RenameAlbum(_ context.Context, id, name string) error {
+	d.albumMu.Lock()
+	defer d.albumMu.Unlock()
 	d.names[id] = name
 	return nil
 }
 func (d *albumTarget) AlbumMembers(_ context.Context, id string) ([]string, error) {
+	d.albumMu.Lock()
+	defer d.albumMu.Unlock()
 	members, ok := d.albums[id]
 	if !ok {
 		return nil, &bridge.Error{Code: bridge.NotFound}
@@ -174,6 +182,8 @@ func (d *albumTarget) AlbumMembers(_ context.Context, id string) ([]string, erro
 	return slices.Clone(members), nil
 }
 func (d *albumTarget) AddMembers(_ context.Context, id string, nodes []string) error {
+	d.albumMu.Lock()
+	defer d.albumMu.Unlock()
 	if d.addErr != nil {
 		return d.addErr
 	}
@@ -187,6 +197,8 @@ func (d *albumTarget) AddMembers(_ context.Context, id string, nodes []string) e
 	return nil
 }
 func (d *albumTarget) RemoveMembers(_ context.Context, id string, nodes []string) error {
+	d.albumMu.Lock()
+	defer d.albumMu.Unlock()
 	for _, n := range nodes {
 		d.albums[id] = slices.DeleteFunc(d.albums[id], func(s string) bool { return s == n })
 		d.removed = append(d.removed, id+":"+n)
