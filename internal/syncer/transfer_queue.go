@@ -165,9 +165,12 @@ func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 					return
 				}
 				selectMu.Lock()
-				hints := xferHintsPending(ctx, e)
+				before := xferHintsPending(ctx, e)
 				err = e.processHints(ctx, 1)
-				if err == nil && hints {
+				// A hint arriving between the probe and the processing pass is
+				// still processed here, so either probe proving a hint existed
+				// means the queue may have mutated and the snapshot is stale.
+				if err == nil && (before || xferHintsPending(ctx, e)) {
 					xferRefreshSnapshot(ctx, e, xferStateFor(e))
 				}
 				var j *job

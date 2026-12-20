@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"mime"
@@ -50,6 +51,8 @@ func xferStrictlyVerified(t bridge.Target) bool {
 
 func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 	started := time.Now()
+	companion := false
+	var err error
 	var unlock func()
 	defer func() {
 		// Persist the outcome before allowing another worker to use this content.
@@ -68,7 +71,7 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 	if j.state != "unconfirmed" {
 		// Only a durable Live Photo relationship makes a hidden companion
 		// eligible; every other hidden video keeps its exclusion.
-		companion, err := e.companionAsset(ctx, j.id)
+		companion, err = e.companionAsset(ctx, j.id)
 		if err != nil {
 			return err
 		}
@@ -113,7 +116,7 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 	// A crash or lost response after dispatch is never permission to POST again.
 	uncertain := j.state == "unconfirmed"
 	var known string
-	err := e.store.db.QueryRowContext(ctx, `SELECT node_id FROM assets
+	err = e.store.db.QueryRowContext(ctx, `SELECT node_id FROM assets
 		WHERE account_id=? AND md5=? AND size=? AND state IN ('confirmed','existing','running','unconfirmed')
 		AND node_id!='' ORDER BY (state='confirmed') DESC,(state='existing') DESC LIMIT 1`,
 		e.opts.AccountID, j.md5, j.size).Scan(&known)
@@ -196,6 +199,23 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 	// remote write is gated. An upload already streaming never rechecks.
 	if !e.windowOpen(e.opts.Now()) {
 		return e.deferUpload(ctx, j)
+	}
+	if !uncertain {
+		// The drain snapshot freezes each row's metadata at selection time, but
+		// the exclusion policy is authoritative at the write boundary: a retag
+		// landed during the long staging download must still stop the upload.
+		var fresh string
+		var current bridge.Asset
+		if dbErr := e.store.db.QueryRowContext(ctx, "SELECT metadata FROM assets WHERE account_id=? AND id=?",
+			e.opts.AccountID, j.id).Scan(&fresh); dbErr == nil && json.Unmarshal([]byte(fresh), &current) == nil {
+			reason := e.opts.Filters.Exclude(current)
+			if companion {
+				reason = e.companionExclusion(current)
+			}
+			if reason != "" {
+				return e.skip(ctx, j, reason)
+			}
+		}
 	}
 	if filepath.Base(j.stage) != j.stage || !strings.HasPrefix(j.stage, "original-") {
 		return errors.New("staging_corrupt")
