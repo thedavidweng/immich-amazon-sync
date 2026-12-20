@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -229,5 +230,63 @@ func TestStatusNeverImpliesCaptureDateSupport(t *testing.T) {
 	opts.CaptureDate = "best_effort"
 	if _, err := syncer.New(store, s, d, opts); err == nil {
 		t.Fatal("unknown capture-date capability accepted")
+	}
+}
+
+// strictFake declares adapter-side strict verification and counts every
+// GetNode re-read the syncer still performs.
+type strictFake struct {
+	*targetFake
+	mu   sync.Mutex
+	gets int
+}
+
+func (s *strictFake) StrictVerification() bool { return true }
+
+func (s *strictFake) GetNode(ctx context.Context, id string) (bridge.Node, error) {
+	s.mu.Lock()
+	s.gets++
+	s.mu.Unlock()
+	return s.targetFake.GetNode(ctx, id)
+}
+
+// A strictly verifying adapter already proved content, ownership and placement
+// before returning a node, so the syncer must not spend metadata reads
+// re-proving the same node after Find or after Upload.
+func TestStrictlyVerifiedNodesAreNotReRead(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		preexisting bool
+	}{
+		{name: "upload"},
+		{name: "reuse", preexisting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := photo("strict")
+			data := "hello"
+			s := &sourceFake{identity: "source", pages: map[string]bridge.Page{"": {Assets: []bridge.Asset{a}}},
+				data: map[string]string{"strict": data}}
+			d := &strictFake{targetFake: &targetFake{identity: "target"}}
+			if tc.preexisting {
+				d.nodes = []bridge.Node{{ID: "remote", Name: a.Name, MD5: contentMD5(data), Size: 5}}
+			}
+			store, err := syncer.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if err := engine(t, store, s, d, options()).Once(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if st := status(t, engine(t, store, s, d, options())); st.Confirmed+st.Existing != 1 {
+				t.Fatalf("asset not settled: %+v", st)
+			}
+			d.mu.Lock()
+			gets := d.gets
+			d.mu.Unlock()
+			if gets != 0 {
+				t.Fatalf("strictly verified node was re-read %d times", gets)
+			}
+		})
 	}
 }

@@ -1,0 +1,257 @@
+package syncer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// xferDrainState is the drain-local view of the transfer queue and the ledger
+// counts. One drain selects its bounded candidate snapshot once instead of
+// re-sorting the queue for every dispatch, and logJob reads counts from the
+// snapshot instead of rescanning the ledger for every job.
+type xferDrainState struct {
+	queueMu     sync.Mutex
+	jobs        []*job
+	built       bool
+	stagedOrder bool
+	countMu     sync.Mutex
+	counts      Status
+}
+
+// xferDrains keys the active drain state by engine because the Engine struct
+// itself is shared with sibling workers that must not change here.
+var xferDrains sync.Map
+
+func xferStateFor(e *Engine) *xferDrainState {
+	if state, ok := xferDrains.Load(e); ok {
+		return state.(*xferDrainState)
+	}
+	state, _ := xferDrains.LoadOrStore(e, &xferDrainState{})
+	return state.(*xferDrainState)
+}
+
+// xferSelect reads the bounded candidate rows once, in drain dispatch order.
+// Rows are unmarshalled upfront so a corrupt row is skipped exactly once
+// rather than on every dispatch.
+func xferSelect(ctx context.Context, e *Engine) []*job {
+	now := e.opts.Now()
+	deferAllowed := 0
+	if e.windowOpen(now) {
+		deferAllowed = 1
+	}
+	videoHold := 0
+	if e.videoHold.Load() {
+		videoHold = 1
+	}
+	rows, err := e.store.db.QueryContext(ctx, `SELECT id,metadata,state,stage_name,md5,sha1,size,node_id,attempts FROM assets a
+		WHERE account_id=? AND state IN ('pending','staged','deferred','unconfirmed','failed') AND next_at<=? AND `+e.attemptLimit("")+`
+		AND error_code!='source_changed' AND (state!='deferred' OR ?)
+		AND (state='unconfirmed' OR `+videoHoldSQL+`)
+		AND `+e.eligibleSQL()+` ORDER BY (? AND stage_name!='') DESC,priority DESC,id LIMIT 64`,
+		e.opts.AccountID, now.UnixMilli(), deferAllowed, videoHold, e.stagingBusy.Load())
+	if err != nil {
+		return nil
+	}
+	var jobs []*job
+	for rows.Next() {
+		var j job
+		var metadata string
+		if err = rows.Scan(&j.id, &metadata, &j.state, &j.stage, &j.md5, &j.sha1, &j.size, &j.node, &j.attempts); err != nil {
+			break
+		}
+		if err = json.Unmarshal([]byte(metadata), &j.asset); err != nil {
+			err = nil
+			continue
+		}
+		j.xferFrom = j.state
+		jobs = append(jobs, &j)
+	}
+	if errors.Join(err, rows.Err(), rows.Close()) != nil {
+		return nil
+	}
+	xferScopes(ctx, e, jobs)
+	return jobs
+}
+
+// xferScopes resolves every candidate's logging scope in one batched query so
+// no outcome line costs a ledger read of its own.
+func xferScopes(ctx context.Context, e *Engine, jobs []*job) {
+	if len(jobs) == 0 {
+		return
+	}
+	marks := "?" + strings.Repeat(",?", len(jobs)-1)
+	args := make([]any, 0, 2*len(jobs)+2)
+	args = append(args, e.opts.AccountID)
+	for _, j := range jobs {
+		args = append(args, j.id)
+	}
+	args = append(args, e.opts.AccountID)
+	for _, j := range jobs {
+		args = append(args, j.id)
+	}
+	rows, err := e.store.db.QueryContext(ctx, `SELECT asset_id,min(scope) FROM (
+		SELECT m.asset_id,m.scope FROM scope_assets m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
+		WHERE m.account_id=? AND m.asset_id IN (`+marks+`) AND r.active=1 AND m.generation=r.generation
+		UNION ALL SELECT m.asset_id,m.scope FROM signals m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
+		WHERE m.account_id=? AND m.asset_id IN (`+marks+`) AND r.active=1 AND m.generation=r.generation)
+		GROUP BY asset_id`, args...)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, scope string
+		if err := rows.Scan(&id, &scope); err != nil {
+			return
+		}
+		for _, j := range jobs {
+			if j.id == id {
+				j.scope = scope
+			}
+		}
+	}
+}
+
+// xferRefreshSnapshot replaces the candidates under the queue mutex. A hint
+// resolved mid-drain can raise a new or reprioritized row into the queue;
+// everything else the drain does is already covered by the attempted markers.
+func xferRefreshSnapshot(ctx context.Context, e *Engine, state *xferDrainState) {
+	jobs := xferSelect(ctx, e)
+	state.queueMu.Lock()
+	state.jobs = jobs
+	state.built = true
+	state.stagedOrder = e.stagingBusy.Load()
+	state.queueMu.Unlock()
+}
+
+// xferInstallSnapshot selects the bounded candidate snapshot once at drain
+// start and freezes the ledger counts every job outcome is logged against.
+func xferInstallSnapshot(ctx context.Context, e *Engine) {
+	state := xferStateFor(e)
+	xferRefreshSnapshot(ctx, e, state)
+	state.countMu.Lock()
+	state.counts, _ = e.summary(ctx)
+	state.countMu.Unlock()
+}
+
+// xferHintsPending reports whether any hint row is waiting to mutate the
+// queue. It is a small primary-key probe compared to the full candidate scan.
+func xferHintsPending(ctx context.Context, e *Engine) bool {
+	var one int
+	err := e.store.db.QueryRowContext(ctx, "SELECT 1 FROM hints WHERE account_id=? LIMIT 1",
+		e.opts.AccountID).Scan(&one)
+	return err == nil
+}
+
+func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
+	xferInstallSnapshot(ctx, e)
+	defer xferDrains.Delete(e)
+	var selectMu sync.Mutex
+	var windowClosed atomic.Bool
+	results := make(chan error, 64+e.opts.Workers)
+	var workers sync.WaitGroup
+	for range min(e.opts.Workers, e.opts.MaxStagingFiles) {
+		workers.Go(func() {
+			for {
+				if ctx.Err() != nil || windowClosed.Load() {
+					return
+				}
+				paused, err := e.paused(ctx)
+				if err != nil || paused || e.quotaHold.Load() {
+					return
+				}
+				selectMu.Lock()
+				before := xferHintsPending(ctx, e)
+				err = e.processHints(ctx, 1)
+				// A hint arriving between the probe and the processing pass is
+				// still processed here, so either probe proving a hint existed
+				// means the queue may have mutated and the snapshot is stale.
+				if err == nil && (before || xferHintsPending(ctx, e)) {
+					xferRefreshSnapshot(ctx, e, xferStateFor(e))
+				}
+				var j *job
+				if err == nil && len(attempted) < 64 {
+					j, err = e.nextJob(ctx, attempted)
+				}
+				selectMu.Unlock()
+				if err != nil {
+					results <- err
+				}
+				if j == nil {
+					return
+				}
+				err = e.transfer(ctx, j)
+				if errors.Is(err, errWindowClosed) {
+					// Stop selecting new uploads but let sibling workers finish
+					// any upload already streaming.
+					windowClosed.Store(true)
+					return
+				}
+				results <- err
+			}
+		})
+	}
+	workers.Wait()
+	close(results)
+	for err := range results {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// nextJob pops the next unattempted candidate from the drain-local snapshot in
+// the priority order frozen at drain start. A job is attempted at most once
+// per run, so rows whose ledger state changes mid-drain are never re-read here.
+// Once staging contention appears, rows already holding a staged original jump
+// the remaining queue: they release the budget the other rows are waiting for.
+func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, error) {
+	state := xferStateFor(e)
+	state.queueMu.Lock()
+	built := state.built
+	state.queueMu.Unlock()
+	if !built {
+		xferRefreshSnapshot(ctx, e, state)
+	}
+	if e.stagingBusy.Load() {
+		// Contention reorders the queue itself: staged holders must pass the
+		// 64-row bound ahead of rows that can only report staging_busy.
+		state.queueMu.Lock()
+		stale := !state.stagedOrder
+		state.queueMu.Unlock()
+		if stale {
+			xferRefreshSnapshot(ctx, e, state)
+		}
+	}
+	state.queueMu.Lock()
+	defer state.queueMu.Unlock()
+	stagedFirst := e.stagingBusy.Load()
+	pick, fallback := -1, -1
+	for i := range state.jobs {
+		if attempted[state.jobs[i].id] {
+			continue
+		}
+		if fallback < 0 {
+			fallback = i
+		}
+		if !stagedFirst || state.jobs[i].stage != "" {
+			pick = i
+			break
+		}
+	}
+	if pick < 0 {
+		pick = fallback
+	}
+	if pick < 0 {
+		return nil, nil
+	}
+	j := state.jobs[pick]
+	state.jobs = append(state.jobs[:pick], state.jobs[pick+1:]...)
+	attempted[j.id] = true
+	return j, nil
+}
