@@ -10,6 +10,7 @@ tickets, is in [parity.md](parity.md).
 | --- | --- | --- |
 | Immich stable | `v3.3.4`, `69e0cb8606137c4f8dc0e7207a672ff8be39f358`, released October 20, 2026 | Official contract/source inspection and offline adapter fixtures; a live `ca` run used Immich `3.3.3`, not this pin. |
 | Immich comparison | `v2.0.0`, `e4234af3b3bd32f5dd12a2b0808158339deded43` | Offline owned-album/library contracts include timeline and archive; v2 shared albums are unsupported. Other v2/v3 releases are not individually verified. |
+| Immich v4 | `v4.0.1`, released December 21, 2026 | Every consumed operation keeps its v3.3.4 request and required-field contract in the published OpenAPI. A disposable 4.0.1 server returned the same library, album, shared-album, trash, archive, favorite, Live Photo and original-byte results as 3.3.4. Managed Workflow create, verify and remove also passed. No Amazon upload was made from a v4 source; other v4 releases are not individually verified. |
 | Immich main | `166e93559f123313cf9cb4e7324c4ee30e21c618`, OpenAPI says `3.3.0-rc.0` | Stale development metadata, not the stable release number or minimum supported version. |
 | aphotos SDK | `v0.1.5` | Released tag. Carries the `v0.1.4` corrections from SDK PR #13 (strict list/final-status validation, typed transient Retry-After, GetNode auth/rate-error preservation) plus tolerant video-bitrate decoding from SDK PR #15, without which a live video node failed to decode at all. |
 | Local runtime | Offline Go, CLI and container contracts plus one live `ca` acceptance run | Real Amazon upload, node re-read, album creation, membership, account-wide MD5 reuse and opt-in trash propagation verified once for one account and one Immich album; format playback, credential renewal and multi-account behavior remain unverified. |
@@ -139,7 +140,7 @@ contract guarantees a database snapshot.
 
 For v2.0.0, the adapter explicitly enumerates separate `timeline` and `archive`
 streams for whole-library and owned-album scopes. Both streams must finish;
-archived originals remain eligible. v3.3.4 retains the existing flat search
+archived originals remain eligible. v3.3.4 and v4.0.1 retain the existing flat search
 request. v2 shared albums are rejected as unsupported because their search can
 omit other contributors' assets. Other v2/v3 releases are not individually
 verified. A previously completed scan needs a new full scan to discover

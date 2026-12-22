@@ -100,7 +100,7 @@ func bodyOfWorkflow(w workflow.Workflow) workflowBody {
 	}
 }
 
-// Capability detects the declared v3.x contract before any write. Version and
+// Capability detects the declared v3.x/v4.x contract before any write. Version and
 // key permissions are read-only; a missing grant is a polling notice, not an
 // error loop.
 func (w *Workflows) Capability(ctx context.Context) (workflow.Capability, error) {
@@ -114,7 +114,7 @@ func (w *Workflows) Capability(ctx context.Context) (workflow.Capability, error)
 	if err != nil {
 		return workflow.Capability{}, &bridge.Error{Code: bridge.Protocol}
 	}
-	if number != 3 {
+	if number != 3 && number != 4 {
 		capability.Reason = workflow.ReasonVersion
 		return capability, nil
 	}
