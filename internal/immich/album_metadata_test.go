@@ -1,6 +1,7 @@
 package immich_test
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestAlbumMetadataOmitsEmbeddedAssetsForEachVersion(t *testing.T) {
-	for _, major := range []int{2, 3} {
+	for _, major := range []int{2, 3, 4} {
 		for _, operation := range []string{"Album", "Assets"} {
 			t.Run(fmt.Sprintf("v%d/%s", major, operation), func(t *testing.T) {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -34,7 +35,7 @@ func TestAlbumMetadataOmitsEmbeddedAssetsForEachVersion(t *testing.T) {
 							_, _ = fmt.Fprintf(w, `{"id":%q,"albumName":"Owned","assetCount":0,"shared":false%s}`, albumID, assets)
 						} else {
 							if r.URL.RawQuery != "" {
-								t.Errorf("v3 album metadata has no query contract: %q", r.URL.RawQuery)
+								t.Errorf("v%d album metadata has no query contract: %q", major, r.URL.RawQuery)
 							}
 							_, _ = fmt.Fprintf(w, `{"id":%q,"albumName":"Owned","assetCount":0,"shared":false}`, albumID)
 						}
@@ -63,5 +64,26 @@ func TestAlbumMetadataOmitsEmbeddedAssetsForEachVersion(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUnknownMajorVersionIsExplicitlyUnsupported(t *testing.T) {
+	for _, version := range []string{`{"major":1,"minor":0,"patch":0}`, `{"major":5,"minor":0,"patch":0}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/server/version" {
+				t.Errorf("unknown major reached discovery: %s", r.URL.Path)
+			}
+			_, _ = fmt.Fprint(w, version)
+		}))
+		c, err := immich.New(srv.URL, "secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c.Assets(t.Context(), bridge.Scope{Library: true}, "")
+		var remote *bridge.Error
+		if !errors.As(err, &remote) || remote.Code != bridge.Unsupported {
+			t.Errorf("version %s: %v", version, err)
+		}
+		srv.Close()
 	}
 }

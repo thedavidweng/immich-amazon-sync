@@ -86,7 +86,7 @@ func (c *Client) Assets(ctx context.Context, scope bridge.Scope, cursor string) 
 		if *album.Shared {
 			return bridge.Page{}, &bridge.Error{Code: bridge.Unsupported}
 		}
-	} else if !strings.HasPrefix(version, "2.") && !strings.HasPrefix(version, "3.") {
+	} else if !strings.HasPrefix(version, "2.") && !strings.HasPrefix(version, "3.") && !strings.HasPrefix(version, "4.") {
 		return bridge.Page{}, &bridge.Error{Code: bridge.Unsupported}
 	}
 	if strings.HasPrefix(version, "2.") {

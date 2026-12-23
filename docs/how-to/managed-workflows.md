@@ -6,13 +6,13 @@ managed. See [event setup](event-hints.md) for the manual webhook path and the
 [event HTTP contract](../reference/events.md) for payload limits.
 
 Managed onboarding is an explicit, separately authorized write capability. The
-polling key remains read-only. On a supported Immich v3.x server with the
+polling key remains read-only. On a supported Immich v3.x or v4.x server with the
 required permissions, the service creates, verifies and later updates exactly
 one native Workflow that it owns.
 
 ## Prerequisites
 
-- Immich v3.x with Workflows. Immich v2 has none: the service reports a polling
+- Immich v3.x or v4.x with Workflows. Immich v2 has none: the service reports a polling
   fallback and makes no write attempt.
 - A **second** Immich API key, stored in its own mounted file, with
   `workflow.read`, `workflow.create`, `workflow.update` and `workflow.delete`.
@@ -57,7 +57,7 @@ exposes the same fields. The generated secret is displayed only as a path.
 
 On each account cycle, when `managed_workflow` is enabled:
 
-1. Detect `Immich v3.x`, the key's Workflow permissions and the declared
+1. Detect `Immich v3.x` or `v4.x`, the key's Workflow permissions and the declared
    `AssetCreate`/`AssetV1` trigger. A missing version, permission or trigger is
    recorded as a polling notice, not a retry loop.
 2. Look up the persisted owned workflow UUID, or list workflows for an exact
@@ -125,7 +125,7 @@ bearer secret or the workflow UUID.
 
 | Status `workflow_code` | Meaning |
 | --- | --- |
-| `workflow_version_unsupported` | Immich is not v3.x; polling continues and no write is attempted. |
+| `workflow_version_unsupported` | Immich is not v3.x or v4.x; polling continues and no write is attempted. |
 | `workflow_permission_missing` | The separate key lacks a required Workflow grant. Grant it and run `workflow register --apply --force`. |
 | `workflow_trigger_unsupported` | The server does not declare the required trigger/type pair. |
 | `workflow_unconfirmed` | A create or update may have committed; the next cycle reconciles by reading. |

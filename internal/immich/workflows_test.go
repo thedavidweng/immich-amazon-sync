@@ -64,6 +64,15 @@ func TestWorkflowCapabilityDetectsVersionAndDeclaredContract(t *testing.T) {
 			permissions: `{"permissions":["workflow.read","workflow.create","workflow.update","workflow.delete"]}`,
 			triggers:    `[{"trigger":"AssetCreate","types":["AssetV1"]}]`,
 		},
+		"v4-supported": {
+			version:     `{"major":4,"minor":0,"patch":1}`,
+			permissions: `{"permissions":["workflow.read","workflow.create","workflow.update","workflow.delete"]}`,
+			triggers:    `[{"trigger":"AssetCreate","types":["AssetV1"]}]`,
+		},
+		"v5-polls": {
+			version: `{"major":5,"minor":0,"patch":0}`,
+			reason:  workflow.ReasonVersion,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

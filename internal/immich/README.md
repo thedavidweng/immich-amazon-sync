@@ -14,8 +14,9 @@ configured API base and remote user UUID, independent of key rotation.
 Album membership uses the single flat `/search/metadata` contract with `albumIds`,
 `page`, `size`, `order`, and `withExif`. This contract exists in the researched
 v2.0.0 and v3.3.4 pins and is deprecated since v3.2. There is no request-shape
-fallback. v2 shared albums are rejected because their search can omit other
-contributors. Other v2/v3 releases have not been individually verified. Album
+fallback. v4.0.1 keeps the v3.3.4 behavior and uses the same path; unknown major
+versions are rejected before discovery. v2 shared albums are rejected because
+their search can omit other contributors. Other v2/v3 releases have not been individually verified. Album
 metadata `assetCount` includes ineligible entries and is not an eligible count.
 Both v2 album metadata paths explicitly request `withoutAssets=true` so the
 server does not embed the whole album. v3 omits this query; its pinned response
