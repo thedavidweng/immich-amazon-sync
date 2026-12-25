@@ -15,14 +15,22 @@ func listAlbums(cmd *cobra.Command, path, accountID string, asJSON bool) error {
 	if err != nil {
 		return &failure{"configuration_invalid", 2}
 	}
+	if accountID != "" {
+		matches := 0
+		for _, account := range cfg.Accounts {
+			if account.ID == accountID {
+				matches++
+			}
+		}
+		if matches > 1 {
+			return &failure{"configuration_invalid", 2}
+		}
+	}
 	accounts, err := service.Accounts(cfg, accountID)
 	if err != nil {
 		return &failure{err.Error(), 2}
 	}
 	if len(accounts) != 1 {
-		if accountID != "" && len(accounts) > 1 {
-			return &failure{"configuration_invalid", 2}
-		}
 		return &failure{"account_required", 2}
 	}
 	selected := accounts[0]
