@@ -21,7 +21,7 @@ diagnostic states, not healthcheck credential leaks or forced restarts.
 
 Use stock Go format/vet/build/test/race/tidy checks and the existing project's
 golangci-lint convention. One shell gate and mise task are enough. Pin workflow
-actions by full upstream commit SHA; jactionlint checks safety and syntax.
+actions by full upstream commit SHA; arbitre checks safety and syntax.
 The adapter owns its pinned Immich contract test; delivery CI just runs it.
 
 Only an explicitly pushed semantic-version tag starts OCI publication. Run

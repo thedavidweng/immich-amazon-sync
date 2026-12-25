@@ -167,7 +167,7 @@
 
 49. 保留用户已有项目一致的工程偏好：Go 的明确接口、尽量少的外部依赖、不维护重复状态源、Cobra CLI、纯 Go SQLite、单一可执行文件、便于 Coding Agent 理解和测试、避免为想象中的未来添加层级。
 50. 文档按 Diátaxis 分为 Tutorial / How-to / Reference / Explanation，重要架构权衡写 ADR；根级 Agent 指令简短、渐进披露，只有一份 `AGENTS.md`，不要创建面向特定 Agent 的复制指令文件。
-51. CI 基于官方 GitHub Actions，包含 fmt、go vet、go test、race、go mod tidy 检查、lint 和工作流安全/语法检查（同系列项目采用 jactionlint）；公开发布多架构 OCI 镜像并使用不可变版本 tag，避免只提供 `main` 可变 tag。可使用 GoReleaser 统一二进制/容器元数据，但不为发布管线引入不必要的中转层。
+51. CI 基于官方 GitHub Actions，包含 fmt、go vet、go test、race、go mod tidy 检查、lint 和工作流安全/语法检查（同系列项目采用 arbitre）；公开发布多架构 OCI 镜像并使用不可变版本 tag，避免只提供 `main` 可变 tag。可使用 GoReleaser 统一二进制/容器元数据，但不为发布管线引入不必要的中转层。
 52. 新仓库尚未创建；建议开源许可证采用 **AGPL-3.0-only**，与 Rainforest 保持一致；依赖的 MIT SDK 可按其许可证使用，原样保留第三方致谢。此许可证是本次为无上下文执行补齐的**默认拟定项，不代表用户过去已单独确认**；若仓库创建时另有决定，以明确仓库许可证为准。
 
 ## Testing Decisions
