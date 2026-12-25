@@ -56,7 +56,7 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer, version 
 	root.Long = root.Short + "\n\nExit codes: 0 success; 1 operation failure; 2 usage/configuration;\n3 credentials/permission; 4 local storage; 130 canceled."
 	writeVersion := func(cmd *cobra.Command, _ []string) error {
 		if asJSON {
-			return outputError(json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]string{"version": version}))
+			return writeJSON(cmd.OutOrStdout(), map[string]string{"version": version})
 		}
 		_, err := fmt.Fprintln(cmd.OutOrStdout(), version)
 		return outputError(err)
@@ -136,20 +136,13 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer, version 
 			run = func(cmd *cobra.Command, _ []string) error { return listAlbums(cmd, configPath, accountID, asJSON) }
 		} else {
 			run = func(cmd *cobra.Command, _ []string) error {
-				cfg, err := load()
-				if err != nil {
-					return operational(err)
-				}
-				runtime, err := service.Open(cfg, io.Discard)
-				if err != nil {
-					return operational(err)
-				}
-				report, syncErr := runtime.Once(cmd.Context(), "")
-				closeErr := runtime.Close()
-				if err := printReport(out, report, asJSON); err != nil {
-					return err
-				}
-				return operational(errors.Join(syncErr, closeErr))
+				return runWithService(configuredService(load, service.Open), func(runtime *service.Service) error {
+					report, syncErr := runtime.Once(cmd.Context(), "")
+					if err := printReport(out, report, asJSON); err != nil {
+						return err
+					}
+					return syncErr
+				})
 			}
 		}
 		parent.AddCommand(&cobra.Command{Use: child, Short: name + " " + child, Args: cobra.NoArgs, RunE: run})
@@ -158,40 +151,26 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer, version 
 	root.AddCommand(&cobra.Command{
 		Use: "status", Short: "Show durable status without contacting either remote", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := load()
-			if err != nil {
-				return operational(err)
-			}
-			runtime, err := service.OpenReadOnly(cfg, io.Discard)
-			if err != nil {
-				return operational(err)
-			}
-			report, reportErr := runtime.StatusReport(cmd.Context(), "")
-			closeErr := runtime.Close()
-			if err := printReport(out, report, asJSON); err != nil {
-				return err
-			}
-			return operational(errors.Join(reportErr, closeErr))
+			return runWithService(configuredService(load, service.OpenReadOnly), func(runtime *service.Service) error {
+				report, reportErr := runtime.StatusReport(cmd.Context(), "")
+				if err := printReport(out, report, asJSON); err != nil {
+					return err
+				}
+				return reportErr
+			})
 		},
 	})
 	deletions := &cobra.Command{Use: "deletions", RunE: func(*cobra.Command, []string) error { return usage }}
 	deletions.AddCommand(&cobra.Command{
 		Use: "plan", Short: "Show the pending deletion manifest without changing anything", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := load()
-			if err != nil {
-				return operational(err)
-			}
-			runtime, err := service.Open(cfg, io.Discard)
-			if err != nil {
-				return operational(err)
-			}
-			reports, planErr := runtime.DeletionPlan(cmd.Context(), accountID)
-			closeErr := runtime.Close()
-			if err := printDeletions(out, reports, asJSON); err != nil {
-				return err
-			}
-			return operational(errors.Join(planErr, closeErr))
+			return runWithService(configuredService(load, service.Open), func(runtime *service.Service) error {
+				reports, planErr := runtime.DeletionPlan(cmd.Context(), accountID)
+				if err := printDeletions(out, reports, asJSON); err != nil {
+					return err
+				}
+				return planErr
+			})
 		},
 	})
 	root.AddCommand(deletions)
@@ -215,7 +194,7 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer, version 
 			result = known
 		}
 		if asJSON {
-			_ = json.NewEncoder(errOut).Encode(map[string]any{"error": map[string]string{"code": result.code}})
+			_ = writeJSON(errOut, map[string]any{"error": map[string]string{"code": result.code}})
 		} else {
 			_, _ = fmt.Fprintln(errOut, result.code)
 		}
@@ -231,9 +210,32 @@ func operational(err error) error {
 	return &failure{service.Code(err), service.ExitCode(err)}
 }
 
+func configuredService(load func() (config.Config, error), open func(config.Config, io.Writer) (*service.Service, error)) func() (*service.Service, error) {
+	return func() (*service.Service, error) {
+		cfg, err := load()
+		if err != nil {
+			return nil, err
+		}
+		return open(cfg, io.Discard)
+	}
+}
+
+func runWithService(openFn func() (*service.Service, error), fn func(*service.Service) error) error {
+	runtime, err := openFn()
+	if err != nil {
+		return operational(err)
+	}
+	runErr := fn(runtime)
+	return operational(errors.Join(runErr, runtime.Close()))
+}
+
+func writeJSON(out io.Writer, payload any) error {
+	return outputError(json.NewEncoder(out).Encode(payload))
+}
+
 func printReport(out io.Writer, report service.Report, asJSON bool) error {
 	if asJSON {
-		return outputError(json.NewEncoder(out).Encode(report))
+		return writeJSON(out, report)
 	}
 	for _, account := range report.Accounts {
 		excluded := 0
@@ -349,7 +351,7 @@ func printFilters(out io.Writer, cfg config.Config, asJSON bool) error {
 		entries = append(entries, entry{Account: account.ID, Filters: account.Policy(), LivePhotoMode: string(account.PairMode())})
 	}
 	if asJSON {
-		return outputError(json.NewEncoder(out).Encode(map[string]any{"accounts": entries}))
+		return writeJSON(out, map[string]any{"accounts": entries})
 	}
 	for _, item := range entries {
 		tags := "-"
@@ -391,7 +393,7 @@ func printUsage(out io.Writer, prefix string, usage syncer.UsageStatus) error {
 
 func printDeletions(out io.Writer, reports []service.DeletionReport, asJSON bool) error {
 	if asJSON {
-		return outputError(json.NewEncoder(out).Encode(map[string]any{"accounts": reports}))
+		return writeJSON(out, map[string]any{"accounts": reports})
 	}
 	for _, report := range reports {
 		if _, err := fmt.Fprintf(out, "%s deletion_pending=%d synced=%d blocked=%t\n",
@@ -409,7 +411,7 @@ func printDeletions(out io.Writer, reports []service.DeletionReport, asJSON bool
 
 func printDiagnosis(out io.Writer, report service.DoctorReport, asJSON bool) error {
 	if asJSON {
-		return outputError(json.NewEncoder(out).Encode(report))
+		return writeJSON(out, report)
 	}
 	if _, err := fmt.Fprintf(out, "local_storage %s\n", report.Storage.Code); err != nil {
 		return outputError(err)

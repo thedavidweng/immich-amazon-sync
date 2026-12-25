@@ -218,3 +218,14 @@ func TestCompanionExemptionIsLimitedToTheMediaTypeRule(t *testing.T) {
 		t.Fatalf("companion tag rule = %q", reason)
 	}
 }
+
+var benchmarkExcludeReason string
+
+func BenchmarkPolicyExclude(b *testing.B) {
+	policy := filter.Policy{SkipRAW: true}.Normalize()
+	asset := image("IMG_0001.CR2")
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		benchmarkExcludeReason = policy.Exclude(asset)
+	}
+}

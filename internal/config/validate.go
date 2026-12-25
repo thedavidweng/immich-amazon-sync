@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
@@ -34,7 +33,20 @@ func (a *Account) normalizeFilters() error {
 	return nil
 }
 
-var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
+func validIdentifier(value string) bool {
+	if len(value) == 0 || len(value) > 128 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		alphanumeric := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		if alphanumeric || i > 0 && (c == '_' || c == '-') {
+			continue
+		}
+		return false
+	}
+	return true
+}
 
 func (w *TransferWindow) validate() error {
 	if w == nil {
@@ -94,18 +106,18 @@ func (c Config) Validate() error {
 	}
 	seen := make(map[string]bool)
 	for _, account := range c.Accounts {
-		if !identifier.MatchString(account.ID) || seen[account.ID] {
+		if !validIdentifier(account.ID) || seen[account.ID] {
 			return errors.New("account_id_invalid")
 		}
 		seen[account.ID] = true
-		if err := account.validate(c.DataDir); err != nil {
+		if err := account.validate(); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (a Account) validate(_ string) error {
+func (a Account) validate() error {
 	if a.Filters != nil && a.IncludeVideos != nil {
 		return errors.New("filter_conflict")
 	}
@@ -194,7 +206,7 @@ func (a Account) validate(_ string) error {
 		return errors.New("direct_root_invalid")
 	}
 	for _, id := range a.AlbumIDs {
-		if !identifier.MatchString(id) {
+		if !validIdentifier(id) {
 			return errors.New("album_id_invalid")
 		}
 	}

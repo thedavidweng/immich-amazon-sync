@@ -22,6 +22,21 @@ type accountView struct {
 	Code    string
 }
 
+func findAccount(accounts []config.Account, id string) (config.Account, int) {
+	for i, account := range accounts {
+		if account.ID == id {
+			return account, i
+		}
+	}
+	return config.Account{}, -1
+}
+
+func splitList(value string) []string {
+	return strings.FieldsFunc(value, func(c rune) bool {
+		return c == ',' || c == ' ' || c == '\n' || c == '\r' || c == '\t'
+	})
+}
+
 // Health is the one-line answer to "is this account backing up normally?".
 type Health struct {
 	Label, Tone string
@@ -105,26 +120,19 @@ func (d *dashboard) accountPage(w http.ResponseWriter, r *http.Request) {
 	}
 	view := editor{CSRF: entry.CSRF, Original: r.PathValue("id"), Policy: config.Account{}.Policy()}
 	if view.Original != "" {
-		found := false
-		for _, account := range d.backend.Config().Accounts {
-			if account.ID == view.Original {
-				view.Account, found = account, true
-				break
-			}
-		}
-		if !found {
+		account, index := findAccount(d.backend.Config().Accounts, view.Original)
+		if index < 0 {
 			d.fail(w, http.StatusNotFound, "account_not_found")
 			return
 		}
+		view.Account = account
 		view.Policy = view.Account.Policy()
 	}
 	d.render(w, "editor", view)
 }
 
 func formAccount(r *http.Request) (config.Account, error) {
-	ids := strings.FieldsFunc(r.PostForm.Get("album_ids"), func(c rune) bool {
-		return c == ',' || c == ' ' || c == '\n' || c == '\r' || c == '\t'
-	})
+	ids := splitList(r.PostForm.Get("album_ids"))
 	for _, id := range r.PostForm["album_id"] {
 		if !slices.Contains(ids, id) {
 			ids = append(ids, id)
@@ -150,9 +158,7 @@ func formAccount(r *http.Request) (config.Account, error) {
 	policy.SkipRAW = r.PostForm.Get("skip_raw") == "on"
 	includeArchived := r.PostForm.Get("include_archived") == "on"
 	policy.IncludeArchived = &includeArchived
-	policy.ExcludedTags = strings.FieldsFunc(r.PostForm.Get("excluded_tags"), func(c rune) bool {
-		return c == ',' || c == ' ' || c == '\n' || c == '\r' || c == '\t'
-	})
+	policy.ExcludedTags = splitList(r.PostForm.Get("excluded_tags"))
 	if err := policy.Validate(); err != nil {
 		return config.Account{}, err
 	}
@@ -262,33 +268,23 @@ func (d *dashboard) saveAccount(w http.ResponseWriter, r *http.Request) {
 	// Direct roots are configuration-file only; an account edit must not drop
 	// an operator-approved read-only mapping.
 	if original != "" {
-		for _, existing := range cfg.Accounts {
-			if existing.ID == original {
-				account.DirectRoots = existing.DirectRoots
-				break
-			}
+		if existing, index := findAccount(cfg.Accounts, original); index >= 0 {
+			account.DirectRoots = existing.DirectRoots
 		}
 	}
 	if original == "" {
-		for _, existing := range cfg.Accounts {
-			if existing.ID == account.ID {
-				d.fail(w, http.StatusBadRequest, "account_id_invalid")
-				return
-			}
+		if _, index := findAccount(cfg.Accounts, account.ID); index >= 0 {
+			d.fail(w, http.StatusBadRequest, "account_id_invalid")
+			return
 		}
 		cfg.Accounts = append(cfg.Accounts, account)
 	} else {
-		found := false
-		for i, existing := range cfg.Accounts {
-			if existing.ID == original && account.ID == original {
-				cfg.Accounts[i], found = account, true
-				break
-			}
-		}
-		if !found {
+		_, index := findAccount(cfg.Accounts, original)
+		if index < 0 || account.ID != original {
 			d.fail(w, http.StatusNotFound, "account_not_found")
 			return
 		}
+		cfg.Accounts[index] = account
 	}
 	if err := d.backend.Save(cfg); err != nil {
 		d.fail(w, http.StatusBadRequest, d.backend.Code(err))
