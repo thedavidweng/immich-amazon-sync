@@ -136,13 +136,13 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer, version 
 			run = func(cmd *cobra.Command, _ []string) error { return listAlbums(cmd, configPath, accountID, asJSON) }
 		} else {
 			run = func(cmd *cobra.Command, _ []string) error {
-				return runWithService(configuredService(load, service.Open), func(runtime *service.Service) error {
-					report, syncErr := runtime.Once(cmd.Context(), "")
-					if err := printReport(out, report, asJSON); err != nil {
-						return err
-					}
-					return syncErr
-				})
+				return runReportWithService(configuredService(load, service.Open),
+					func(runtime *service.Service) (service.Report, error) {
+						return runtime.Once(cmd.Context(), "")
+					},
+					func(report service.Report) error {
+						return printReport(out, report, asJSON)
+					})
 			}
 		}
 		parent.AddCommand(&cobra.Command{Use: child, Short: name + " " + child, Args: cobra.NoArgs, RunE: run})
@@ -151,26 +151,26 @@ func Execute(ctx context.Context, args []string, out, errOut io.Writer, version 
 	root.AddCommand(&cobra.Command{
 		Use: "status", Short: "Show durable status without contacting either remote", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runWithService(configuredService(load, service.OpenReadOnly), func(runtime *service.Service) error {
-				report, reportErr := runtime.StatusReport(cmd.Context(), "")
-				if err := printReport(out, report, asJSON); err != nil {
-					return err
-				}
-				return reportErr
-			})
+			return runReportWithService(configuredService(load, service.OpenReadOnly),
+				func(runtime *service.Service) (service.Report, error) {
+					return runtime.StatusReport(cmd.Context(), "")
+				},
+				func(report service.Report) error {
+					return printReport(out, report, asJSON)
+				})
 		},
 	})
 	deletions := &cobra.Command{Use: "deletions", RunE: func(*cobra.Command, []string) error { return usage }}
 	deletions.AddCommand(&cobra.Command{
 		Use: "plan", Short: "Show the pending deletion manifest without changing anything", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runWithService(configuredService(load, service.Open), func(runtime *service.Service) error {
-				reports, planErr := runtime.DeletionPlan(cmd.Context(), accountID)
-				if err := printDeletions(out, reports, asJSON); err != nil {
-					return err
-				}
-				return planErr
-			})
+			return runReportWithService(configuredService(load, service.Open),
+				func(runtime *service.Service) ([]service.DeletionReport, error) {
+					return runtime.DeletionPlan(cmd.Context(), accountID)
+				},
+				func(reports []service.DeletionReport) error {
+					return printDeletions(out, reports, asJSON)
+				})
 		},
 	})
 	root.AddCommand(deletions)
@@ -227,6 +227,19 @@ func runWithService(openFn func() (*service.Service, error), fn func(*service.Se
 	}
 	runErr := fn(runtime)
 	return operational(errors.Join(runErr, runtime.Close()))
+}
+
+func runReportWithService[T any](openFn func() (*service.Service, error), query func(*service.Service) (T, error), print func(T) error) error {
+	runtime, err := openFn()
+	if err != nil {
+		return operational(err)
+	}
+	report, runErr := query(runtime)
+	closeErr := runtime.Close()
+	if err := print(report); err != nil {
+		return err
+	}
+	return operational(errors.Join(runErr, closeErr))
 }
 
 func writeJSON(out io.Writer, payload any) error {
