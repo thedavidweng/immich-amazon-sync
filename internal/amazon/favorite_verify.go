@@ -2,6 +2,8 @@ package amazon
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 
 	"github.com/thedavidweng/amazon-photos/pkg/aphotos"
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
@@ -22,7 +24,7 @@ type favoriteSettingsFields struct {
 }
 
 type favoriteSettingsEnvelope struct {
-	Settings *favoriteSettingsFields `json:"settings"`
+	Settings *favoriteSettingsFields `json:"settings,case:ignore"`
 }
 
 // parseFavoriteSettings decodes settings presence, favorite presence and the
@@ -33,7 +35,8 @@ func parseFavoriteSettings(n *aphotos.Node) (settings, field, value bool, err er
 		return false, false, false, &bridge.Error{Code: bridge.FavoriteUnconfirmed}
 	}
 	var envelope favoriteSettingsEnvelope
-	if json.Unmarshal(n.Raw, &envelope) != nil {
+	if jsonv2.Unmarshal(n.Raw, &envelope, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true),
+		json.MatchCaseSensitiveDelimiter(true), json.MergeWithLegacySemantics(true)) != nil {
 		return false, false, false, &bridge.Error{Code: bridge.FavoriteUnconfirmed}
 	}
 	if envelope.Settings == nil {

@@ -186,6 +186,30 @@ func TestReconcileVerifyMembersReadsRepeatedIDsOnce(t *testing.T) {
 	}
 }
 
+func TestParseFavoriteSettingsPreservesExactFavoriteKey(t *testing.T) {
+	tests := map[string]struct {
+		raw             string
+		settings, field bool
+		value           bool
+	}{
+		"exact":            {`{"settings":{"favorite":true}}`, true, true, true},
+		"wrong-case-field": {`{"settings":{"Favorite":true}}`, true, false, false},
+		"wrong-case-root":  {`{"Settings":{"favorite":true}}`, true, true, true},
+		"delimiter-root":   {`{"set_tings":{"favorite":true}}`, false, false, false},
+		"missing-field":    {`{"settings":{"hidden":false}}`, true, false, false},
+		"null-field":       {`{"settings":{"favorite":null}}`, true, false, false},
+		"null-settings":    {`{"settings":null}`, false, false, false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			settings, field, value, err := parseFavoriteSettings(&aphotos.Node{Raw: json.RawMessage(tt.raw)})
+			if err != nil || settings != tt.settings || field != tt.field || value != tt.value {
+				t.Fatalf("parseFavoriteSettings = %v, %v, %v, %v; want %v, %v, %v, nil", settings, field, value, err, tt.settings, tt.field, tt.value)
+			}
+		})
+	}
+}
+
 func TestRawExplicitSize(t *testing.T) {
 	tests := map[string]struct {
 		raw  string
