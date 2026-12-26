@@ -408,3 +408,125 @@ func TestIncludingTrashedRequestsDeletedAssets(t *testing.T) {
 		t.Fatalf("withDeleted flags: %v", seen)
 	}
 }
+
+func TestUUIDv4Strictness(t *testing.T) {
+	for name, tt := range map[string]struct {
+		id    string
+		valid bool
+	}{
+		"lower":          {assetID, true},
+		"upper hex":      {"AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA", true},
+		"upper variant":  {"aaaaaaaa-aaaa-4aaa-Aaaa-aaaaaaaaaaaa", true},
+		"version 3":      {"22222222-2222-3222-8222-222222222222", false},
+		"variant c":      {"22222222-2222-4222-c222-222222222222", false},
+		"short":          {"22222222-2222-4222-8222-22222222222", false},
+		"missing hyphen": {"22222222-22224222-8222-222222222222", false},
+		"non hex":        {"22222222-2222-4222-8222-22222222222g", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, `{"id":"`+tt.id+`"}`)
+			}))
+			defer srv.Close()
+			c, _ := immich.New(srv.URL, "secret")
+			_, err := c.Identity(t.Context())
+			if (err == nil) != tt.valid {
+				t.Fatalf("uuid validity = %v, err %v", tt.valid, err)
+			}
+		})
+	}
+}
+
+func TestAssetJSONCompatibilityEdges(t *testing.T) {
+	tag := `"tags":[{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Private","value":"private"}]`
+	anchor := `"livePhotoVideoId":"33333333-3333-4333-8333-333333333333"`
+	withTag := strings.Replace(photoJSON, anchor, tag+","+anchor, 1)
+	for name, tt := range map[string]struct {
+		body    string
+		name    string
+		created string
+		size    int64
+		tags    int
+	}{
+		"escaped asset key":          {strings.Replace(photoJSON, `"id":`, `"\u0069d":`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 0},
+		"case-insensitive asset key": {strings.Replace(photoJSON, `"id":`, `"ID":`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 0},
+		"duplicate null string keeps prior value": {
+			strings.Replace(photoJSON, `"originalFileName":"photo.heic"`, `"originalFileName":"first.heic","originalFileName":null`, 1),
+			"first.heic", "2026-10-01T12:00:00Z", 3, 0,
+		},
+		"duplicate null time keeps prior value": {
+			strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-02T12:00:00Z","fileCreatedAt":null`, 1),
+			"photo.heic", "2026-10-02T12:00:00Z", 3, 0,
+		},
+		"escaped and duplicate tags": {
+			strings.Replace(photoJSON, anchor, `"tags":[],"tags":[{"\u0069d":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Private","value":"private"}],`+anchor, 1),
+			"photo.heic", "2026-10-01T12:00:00Z", 3, 1,
+		},
+		"case-insensitive tag key":  {strings.Replace(withTag, `"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"`, `"ID":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 1},
+		"case-insensitive exif key": {strings.Replace(photoJSON, `"fileSizeInByte"`, `"FileSizeInByte"`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 0},
+		"offset time":               {strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:00+02:30"`, 1), "photo.heic", "2026-10-01T09:30:00Z", 3, 0},
+		"ten digit fraction":        {strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:00.1234567891Z"`, 1), "photo.heic", "2026-10-01T12:00:00.123456789Z", 3, 0},
+		"escaped surrogate pair":    {strings.Replace(photoJSON, `"originalFileName":"photo.heic"`, `"originalFileName":"\ud83d\ude00.heic"`, 1), "😀.heic", "2026-10-01T12:00:00Z", 3, 0},
+		"invalid utf8 replacement":  {strings.Replace(photoJSON, `"originalFileName":"photo.heic"`, `"originalFileName":"`+string([]byte{0xff})+`.heic"`, 1), "�.heic", "2026-10-01T12:00:00Z", 3, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, tt.body)
+			}))
+			defer srv.Close()
+			c, _ := immich.New(srv.URL, "secret")
+			a, err := c.Asset(t.Context(), assetID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantTime, err := time.Parse(time.RFC3339Nano, tt.created)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.Name != tt.name || !a.TakenAt.Equal(wantTime) || a.Size != tt.size || len(a.Tags) != tt.tags {
+				t.Fatalf("asset compatibility: %+v", a)
+			}
+		})
+	}
+}
+
+func TestMalformedOptionalAssetMetadataIsRejected(t *testing.T) {
+	for name, body := range map[string]string{
+		"negative size":       strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":-1`, 1),
+		"fractional size":     strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":3.5`, 1),
+		"overflow size":       strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":9223372036854775808`, 1),
+		"null offline":        strings.Replace(photoJSON, `"isOffline":false`, `"isOffline":null`, 1),
+		"string trashed":      strings.Replace(photoJSON, `"isTrashed":false`, `"isTrashed":"false"`, 1),
+		"numeric library":     strings.Replace(photoJSON, `"libraryId":null`, `"libraryId":3`, 1),
+		"short checksum":      strings.Replace(photoJSON, `"checksum":"qZk+NkcGgWq6PiVxeFDCbJzQ2J0="`, `"checksum":"qZk+NkcGgWq6PiVxeFDCbJzQ2J"`, 1),
+		"leap second":         strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:60Z"`, 1),
+		"bad timezone minute": strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:00+02:60"`, 1),
+		"bad timezone hour":   strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:00+24:00"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, body)
+			}))
+			defer srv.Close()
+			c, _ := immich.New(srv.URL, "secret")
+			if _, err := c.Asset(t.Context(), assetID); err == nil {
+				t.Fatal("malformed optional metadata accepted")
+			}
+		})
+	}
+}
+
+func TestHTTPDateRetryAfterIsPreserved(t *testing.T) {
+	retry := time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", retry)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c, _ := immich.New(srv.URL, "secret")
+	_, err := c.Identity(t.Context())
+	var remote *bridge.Error
+	if !errors.As(err, &remote) || remote.RetryAfter <= 28*time.Second || remote.RetryAfter > 30*time.Second {
+		t.Fatalf("HTTP-date retry-after: %#v", err)
+	}
+}
