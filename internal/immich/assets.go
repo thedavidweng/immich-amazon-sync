@@ -18,8 +18,9 @@ func isUUIDv4(s string) bool {
 	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' || s[14] != '4' {
 		return false
 	}
-	variant := s[19] | 32
-	if variant != '8' && variant != '9' && variant != 'a' && variant != 'b' {
+	switch s[19] {
+	case '8', '9', 'a', 'b', 'A', 'B':
+	default:
 		return false
 	}
 	for i := 0; i < 36; i++ {
@@ -35,8 +36,11 @@ func isUUIDv4(s string) bool {
 }
 
 func isHexDigit(c byte) bool {
+	if c >= '0' && c <= '9' {
+		return true
+	}
 	c |= 32
-	return c-'0' <= 9 || c-'a' <= 5
+	return c >= 'a' && c <= 'f'
 }
 
 func (c *Client) Albums(ctx context.Context) ([]bridge.Album, error) {

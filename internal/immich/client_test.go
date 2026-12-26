@@ -156,6 +156,7 @@ func TestMalformedPagesCannotProveCompletion(t *testing.T) {
 		"trailing-asset-comma": `{"assets":{"count":1,"items":[` + photoJSON[:len(photoJSON)-1] + `,}],"nextPage":null}}`,
 		"trailing-garbage":     `{"assets":{"count":0,"items":[],"nextPage":null}}x`,
 		"bad-unknown-value":    `{"assets":{"count":0,"items":[],"nextPage":null},"extra":{"bad":]}}`,
+		"bad-unicode-escape":   `{"assets":{"count":0,"items":[],"nextPage":null},"extra":"` + "\\u" + string([]byte{0x10}) + `000"}`,
 		"bad-string-escape":    `{"assets":{"count":1,"items":[` + strings.Replace(photoJSON, `"type":"IMAGE"`, `"type":"IMA\qE"`, 1) + `],"nextPage":null}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -448,18 +449,21 @@ func TestUUIDv4Strictness(t *testing.T) {
 		id    string
 		valid bool
 	}{
-		"lower":          {assetID, true},
-		"upper hex":      {"AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA", true},
-		"upper variant":  {"aaaaaaaa-aaaa-4aaa-Aaaa-aaaaaaaaaaaa", true},
-		"version 3":      {"22222222-2222-3222-8222-222222222222", false},
-		"variant c":      {"22222222-2222-4222-c222-222222222222", false},
-		"short":          {"22222222-2222-4222-8222-22222222222", false},
-		"missing hyphen": {"22222222-22224222-8222-222222222222", false},
-		"non hex":        {"22222222-2222-4222-8222-22222222222g", false},
+		"lower":           {assetID, true},
+		"upper hex":       {"AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA", true},
+		"upper variant":   {"aaaaaaaa-aaaa-4aaa-Aaaa-aaaaaaaaaaaa", true},
+		"version 3":       {"22222222-2222-3222-8222-222222222222", false},
+		"variant c":       {"22222222-2222-4222-c222-222222222222", false},
+		"short":           {"22222222-2222-4222-8222-22222222222", false},
+		"missing hyphen":  {"22222222-22224222-8222-222222222222", false},
+		"non hex":         {"22222222-2222-4222-8222-22222222222g", false},
+		"control hex":     {"22222222-2222-4222-8222-22222222222\x10", false},
+		"control variant": {"22222222-2222-4222-\x18222-222222222222", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = fmt.Fprint(w, `{"id":"`+tt.id+`"}`)
+				id, _ := json.Marshal(tt.id)
+				_, _ = fmt.Fprint(w, `{"id":`+string(id)+`}`)
 			}))
 			defer srv.Close()
 			c, _ := immich.New(srv.URL, "secret")
