@@ -11,7 +11,16 @@ import (
 
 func anonymousID(id string) string {
 	sum := sha256.Sum256([]byte(id))
-	return hex.EncodeToString(sum[:8])
+	var encoded [16]byte
+	hex.Encode(encoded[:], sum[:8])
+	return string(encoded[:])
+}
+
+func (e *Engine) anonymousAccount() string {
+	e.hashOnce.Do(func() {
+		e.accountHash = anonymousID(e.opts.AccountID)
+	})
+	return e.accountHash
 }
 
 // xferAddCount applies one job's state transition to the drain-local count
@@ -73,21 +82,39 @@ func (e *Engine) logJob(ctx context.Context, j *job, started time.Time, result e
 			stage = "unconfirmed"
 		}
 	}
-	state := xferStateFor(e)
+	state := &e.drainState
 	state.countMu.Lock()
 	if state.counts.Errors == nil {
 		state.counts, _ = e.summary(ctx)
 	}
 	xferAddCount(&state.counts, j.xferFrom, stage)
 	st := state.counts
-	state.countMu.Unlock()
-	args := []any{"account", anonymousID(e.opts.AccountID),
-		"rule", anonymousID(e.opts.AccountID + "\x00" + scope),
-		"job_id", anonymousID(e.opts.AccountID + "\x00" + j.id), "stage", stage,
-		"counts", st, "elapsed_ms", time.Since(started).Milliseconds(), "error_code", code,
-		"last_success", st.LastSuccess}
-	if j.read != "" {
-		args = append(args, "read_source", j.read)
+	if state.scopeHashes == nil {
+		state.scopeHashes = make(map[string]string)
 	}
-	e.opts.Logger.InfoContext(ctx, "job_progress", args...)
+	scopeHash, ok := state.scopeHashes[scope]
+	if !ok {
+		scopeHash = anonymousID(e.opts.AccountID + "\x00" + scope)
+		state.scopeHashes[scope] = scopeHash
+	}
+	state.countMu.Unlock()
+	if j.idHash == "" {
+		j.idHash = anonymousID(e.opts.AccountID + "\x00" + j.id)
+	}
+	attrs := [8]slog.Attr{
+		slog.String("account", e.anonymousAccount()),
+		slog.String("rule", scopeHash),
+		slog.String("job_id", j.idHash),
+		slog.String("stage", stage),
+		slog.Any("counts", st),
+		slog.Int64("elapsed_ms", time.Since(started).Milliseconds()),
+		slog.String("error_code", code),
+		slog.Any("last_success", st.LastSuccess),
+	}
+	if j.read != "" {
+		withRead := append(attrs[:], slog.String("read_source", j.read))
+		e.opts.Logger.LogAttrs(ctx, slog.LevelInfo, "job_progress", withRead...)
+		return
+	}
+	e.opts.Logger.LogAttrs(ctx, slog.LevelInfo, "job_progress", attrs[:]...)
 }

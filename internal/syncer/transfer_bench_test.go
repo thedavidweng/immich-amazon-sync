@@ -73,7 +73,6 @@ func BenchmarkDrainSelection10k(b *testing.B) {
 				break
 			}
 		}
-		xferDrains.Delete(e)
 	}
 }
 

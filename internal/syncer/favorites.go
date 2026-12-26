@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
 )
@@ -304,7 +306,6 @@ type reconcileFavoriteOutcome struct {
 	applied  bool
 	state    string
 	err      error
-	storeErr error
 }
 
 // reconcileFavoriteRemote reconciles one node from an authoritative read.
@@ -312,17 +313,17 @@ type reconcileFavoriteOutcome struct {
 // service, or the account must have recorded takeover. A fresh explicit-true
 // read is always required before the mutation, so a stale belief cannot clear
 // a star.
-func (e *Engine) reconcileFavoriteRemote(ctx context.Context, item pendingFavorite) reconcileFavoriteOutcome {
+func (e *Engine) reconcileFavoriteRemote(ctx context.Context, item pendingFavorite, evidence favoriteEvidence) reconcileFavoriteOutcome {
 	out := reconcileFavoriteOutcome{item: item}
-	content, ok, err := e.favoriteContent(ctx, item.nodeID)
-	if err != nil {
-		out.err = err
+	if evidence.err != nil {
+		out.err = evidence.err
 		return out
 	}
-	if !ok {
+	if !evidence.ok {
 		return out
 	}
 	out.write = true
+	content := evidence.content
 	settle := func(observed, applied bool, state string) reconcileFavoriteOutcome {
 		out.settle, out.observed, out.applied, out.state = true, observed, applied, state
 		return out
@@ -361,28 +362,23 @@ func (e *Engine) reconcileFavoriteRemote(ctx context.Context, item pendingFavori
 }
 
 // reconcileApplyFavorites runs the remote phase of every due node with
-// bounded concurrency. Each outcome is one self-contained UPDATE persisted
-// the moment its node finishes, so a crash mid-batch loses no ownership a
-// completed mutation already earned. Cancellation never blocks that write.
+// bounded concurrency. Their durable outcomes are then written in one
+// transaction; cancellation never blocks that write.
 func (e *Engine) reconcileApplyFavorites(ctx context.Context, due []pendingFavorite) error {
 	if len(due) == 0 {
 		return nil
 	}
 	errCtx := context.WithoutCancel(ctx)
+	contents, err := e.favoriteContents(ctx, due)
+	if err != nil {
+		return err
+	}
 	outcomes := reconcileParallelOutcomes(ctx, due, reconcileWorkers,
 		func(ctx context.Context, item pendingFavorite) reconcileFavoriteOutcome {
-			out := e.reconcileFavoriteRemote(ctx, item)
-			if out.write {
-				if err := e.writeFavoriteOutcome(errCtx, out); err != nil {
-					out.storeErr = err
-				}
-			}
-			return out
+			return e.reconcileFavoriteRemote(ctx, item, contents[item.nodeID])
 		})
-	for _, out := range outcomes {
-		if out.storeErr != nil {
-			return errors.New("storage_unavailable")
-		}
+	if err := e.writeFavoriteOutcomes(errCtx, outcomes); err != nil {
+		return err
 	}
 	var firstErr error
 	for _, out := range outcomes {
@@ -403,54 +399,185 @@ func (e *Engine) reconcileApplyFavorites(ctx context.Context, due []pendingFavor
 	return nil
 }
 
-func (e *Engine) writeFavoriteOutcome(ctx context.Context, out reconcileFavoriteOutcome) error {
-	now := e.opts.Now()
-	if out.settle {
-		if _, err := e.store.db.ExecContext(ctx, `UPDATE favorites SET state=?,applied=?,observed=?,
-			attempts=0,next_at=0,error_code='',checked_at=?,updated_at=? WHERE account_id=? AND node_id=?`,
-			out.state, boolInt(out.applied), boolInt(out.observed), now.UnixMilli(),
-			now.UTC().Format(time.RFC3339Nano), e.opts.AccountID, out.item.nodeID); err != nil {
-			return errors.New("storage_unavailable")
+type favoriteEvidence struct {
+	content bridge.Content
+	ok      bool
+	err     error
+}
+
+// favoriteContents loads the single authoritative media mapping for every due
+// node in one indexed query. The first confirmed row wins exactly as the old
+// per-node probe did; absent mappings simply perform no write.
+func (e *Engine) favoriteContents(ctx context.Context, due []pendingFavorite) (map[string]favoriteEvidence, error) {
+	ids := make([]string, len(due))
+	for i, item := range due {
+		ids[i] = item.nodeID
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, errors.New("storage_unavailable")
+	}
+	rows, err := e.store.db.QueryContext(ctx, `SELECT node_id,md5,size,metadata FROM (
+		SELECT a.node_id,a.md5,a.size,a.metadata,
+			row_number() OVER (PARTITION BY a.node_id ORDER BY (a.state='confirmed') DESC,a.id) AS row_number
+		FROM assets a JOIN json_each(?) wanted ON wanted.value=a.node_id
+		WHERE a.account_id=? AND a.state IN ('confirmed','existing')
+	) WHERE row_number=1`, string(encoded), e.opts.AccountID)
+	if err != nil {
+		return nil, errors.New("storage_unavailable")
+	}
+	contents := make(map[string]favoriteEvidence, len(due))
+	for rows.Next() {
+		var nodeID, digest, metadata string
+		var size int64
+		if err = rows.Scan(&nodeID, &digest, &size, &metadata); err != nil {
+			break
 		}
+		var asset bridge.Asset
+		if err = json.Unmarshal([]byte(metadata), &asset); err != nil {
+			contents[nodeID] = favoriteEvidence{err: errors.New("storage_unavailable")}
+			err = nil
+			continue
+		}
+		contents[nodeID] = favoriteEvidence{ok: true, content: bridge.Content{
+			Name: asset.Name, MIME: asset.MIME, MD5: digest, Size: size,
+			TakenAt: asset.TakenAt, ParentID: e.opts.ParentID,
+		}}
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		return nil, errors.New("storage_unavailable")
+	}
+	return contents, nil
+}
+
+func appendJSONInt(payload []byte, value int64) []byte {
+	return strconv.AppendInt(payload, value, 10)
+}
+
+func appendJSONString(payload []byte, value string) []byte {
+	const hexDigits = "0123456789abcdef"
+	payload = append(payload, '"')
+	start := 0
+	for i := 0; i < len(value); {
+		c := value[i]
+		if c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' {
+				i++
+				continue
+			}
+			payload = append(payload, value[start:i]...)
+			switch c {
+			case '"', '\\':
+				payload = append(payload, '\\', c)
+			case '\n':
+				payload = append(payload, '\\', 'n')
+			case '\r':
+				payload = append(payload, '\\', 'r')
+			case '\t':
+				payload = append(payload, '\\', 't')
+			default:
+				payload = append(payload, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && size == 1 {
+			payload = append(payload, value[start:i]...)
+			payload = append(payload, '\\', 'u', 'f', 'f', 'f', 'd')
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	payload = append(payload, value[start:]...)
+	return append(payload, '"')
+}
+
+// writeFavoriteOutcomes persists the whole parallel batch atomically. Failure
+// rows keep prior checked_at and ownership evidence; -2 is an update-only
+// sentinel because observed uses -1 for unknown.
+func (e *Engine) writeFavoriteOutcomes(ctx context.Context, outcomes []reconcileFavoriteOutcome) error {
+	now := e.opts.Now()
+	updated := now.UTC().Format(time.RFC3339Nano)
+	checked := now.UnixMilli()
+	payload := make([]byte, 1, len(outcomes)*96+2)
+	payload[0] = '['
+	count := 0
+	for _, out := range outcomes {
+		if !out.write {
+			continue
+		}
+		state, code := out.state, ""
+		applied, observed := boolInt(out.applied), boolInt(out.observed)
+		attempts, next, checkedAt := 0, int64(0), checked
+		if !out.settle {
+			code = errorCode(out.err)
+			state = favoriteFailed
+			switch code {
+			case bridge.FavoriteUnconfirmed, bridge.Unconfirmed, "canceled":
+				state, code = favoriteUncertain, bridge.FavoriteUnconfirmed
+			}
+			attempts = out.item.attempts + 1
+			next = now.Add(e.retryDelay(attempts-1, out.err)).UnixMilli()
+			checkedAt = 0
+			applied, observed = -2, -2
+		}
+		if count > 0 {
+			payload = append(payload, ',')
+		}
+		count++
+		payload = append(payload, '[')
+		payload = appendJSONString(payload, out.item.nodeID)
+		payload = append(payload, ',')
+		payload = appendJSONInt(payload, int64(boolInt(out.item.desired)))
+		payload = append(payload, ',')
+		payload = appendJSONInt(payload, int64(applied))
+		payload = append(payload, ',')
+		payload = appendJSONInt(payload, int64(observed))
+		payload = append(payload, ',')
+		payload = appendJSONString(payload, state)
+		payload = append(payload, ',')
+		payload = appendJSONString(payload, code)
+		payload = append(payload, ',')
+		payload = appendJSONInt(payload, int64(attempts))
+		payload = append(payload, ',')
+		payload = appendJSONInt(payload, next)
+		payload = append(payload, ',')
+		payload = appendJSONInt(payload, checkedAt)
+		payload = append(payload, ']')
+	}
+	payload = append(payload, ']')
+	if count == 0 {
 		return nil
 	}
-	code := errorCode(out.err)
-	state := favoriteFailed
-	switch code {
-	case bridge.FavoriteUnconfirmed, bridge.Unconfirmed, "canceled":
-		state, code = favoriteUncertain, bridge.FavoriteUnconfirmed
+	tx, err := e.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.New("storage_unavailable")
 	}
-	attempts := out.item.attempts + 1
-	if _, err := e.store.db.ExecContext(ctx, `UPDATE favorites SET state=?,
-		error_code=?,attempts=?,next_at=?,updated_at=? WHERE account_id=? AND node_id=?`,
-		state, code, attempts, now.Add(e.retryDelay(attempts-1, out.err)).UnixMilli(),
-		now.UTC().Format(time.RFC3339Nano), e.opts.AccountID, out.item.nodeID); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `INSERT INTO favorites(account_id,node_id,desired,applied,observed,state,error_code,attempts,next_at,updated_at,checked_at)
+		SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),
+			json_extract(value,'$[3]'),json_extract(value,'$[4]'),json_extract(value,'$[5]'),
+			json_extract(value,'$[6]'),json_extract(value,'$[7]'),?,json_extract(value,'$[8]')
+		FROM json_each(?) WHERE 1=1
+		ON CONFLICT(account_id,node_id) DO UPDATE SET
+			state=excluded.state,
+			applied=CASE WHEN excluded.applied=-2 THEN favorites.applied ELSE excluded.applied END,
+			observed=CASE WHEN excluded.observed=-2 THEN favorites.observed ELSE excluded.observed END,
+			attempts=excluded.attempts,next_at=excluded.next_at,error_code=excluded.error_code,
+			updated_at=excluded.updated_at,
+			checked_at=CASE WHEN excluded.checked_at=0 THEN favorites.checked_at ELSE excluded.checked_at END`,
+		e.opts.AccountID, updated, string(payload))
+	if err != nil {
+		return errors.New("storage_unavailable")
+	}
+	if err = tx.Commit(); err != nil {
 		return errors.New("storage_unavailable")
 	}
 	return nil
-}
-
-// favoriteContent builds the verification evidence from one settled mapping of
-// the shared node. Media identity, not the mapping that happened to be scanned
-// first, authorizes the write.
-func (e *Engine) favoriteContent(ctx context.Context, nodeID string) (bridge.Content, bool, error) {
-	var digest, metadata string
-	var size int64
-	err := e.store.db.QueryRowContext(ctx, `SELECT md5,size,metadata FROM assets
-		WHERE account_id=? AND node_id=? AND state IN ('confirmed','existing')
-		ORDER BY (state='confirmed') DESC,id LIMIT 1`, e.opts.AccountID, nodeID).
-		Scan(&digest, &size, &metadata)
-	if errors.Is(err, sql.ErrNoRows) {
-		return bridge.Content{}, false, nil
-	}
-	if err != nil {
-		return bridge.Content{}, false, errors.New("storage_unavailable")
-	}
-	var asset bridge.Asset
-	if err := json.Unmarshal([]byte(metadata), &asset); err != nil {
-		return bridge.Content{}, false, errors.New("storage_unavailable")
-	}
-	return bridge.Content{Name: asset.Name, MIME: asset.MIME, MD5: digest, Size: size, TakenAt: asset.TakenAt, ParentID: e.opts.ParentID}, true, nil
 }
 
 func boolInt(value bool) int {

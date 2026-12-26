@@ -15,39 +15,21 @@ const reconcileWorkers = 8
 // result ordering. Items never dispatched because the context ended carry the
 // context error; in-flight items keep their own outcome.
 func reconcileParallel[T any](ctx context.Context, items []T, workers int, fn func(context.Context, T) error) []error {
+	type outcome struct {
+		err error
+		ran bool
+	}
+	outcomes := reconcileParallelOutcomes(ctx, items, workers, func(ctx context.Context, item T) outcome {
+		return outcome{err: fn(ctx, item), ran: true}
+	})
 	errs := make([]error, len(items))
-	if len(items) == 0 {
-		return errs
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	indices := make(chan int)
-	var wg sync.WaitGroup
-	for range min(workers, len(items)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range indices {
-				errs[i] = fn(ctx, items[i])
-			}
-		}()
-	}
-	dispatched := 0
-feed:
-	for i := range items {
-		select {
-		case indices <- i:
-			dispatched = i + 1
-		case <-ctx.Done():
-			break feed
+	for i, out := range outcomes {
+		if out.ran {
+			errs[i] = out.err
+		} else {
+			errs[i] = ctx.Err()
 		}
 	}
-	close(indices)
-	for i := dispatched; i < len(items); i++ {
-		errs[i] = ctx.Err()
-	}
-	wg.Wait()
 	return errs
 }
 

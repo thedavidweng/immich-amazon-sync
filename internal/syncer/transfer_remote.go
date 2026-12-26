@@ -5,8 +5,6 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"database/sql"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -233,8 +231,11 @@ func (e *Engine) transfer(ctx context.Context, j *job) (result error) {
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
-	if n != j.size || hex.EncodeToString(digest.Sum(nil)) != j.md5 ||
-		base64.StdEncoding.EncodeToString(checksum.Sum(nil)) != j.sha1 {
+	var md5Sum [md5.Size]byte
+	var sha1Sum [sha1.Size]byte
+	digest.Sum(md5Sum[:0])
+	checksum.Sum(sha1Sum[:0])
+	if n != j.size || encodeMD5Hex(md5Sum[:]) != j.md5 || encodeSHA1Base64(sha1Sum[:]) != j.sha1 {
 		return errors.New("staging_corrupt")
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {

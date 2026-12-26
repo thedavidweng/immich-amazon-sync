@@ -23,6 +23,18 @@ var copyBuffers = sync.Pool{New: func() any {
 	return &buf
 }}
 
+func encodeMD5Hex(sum []byte) string {
+	var encoded [md5.Size * 2]byte
+	hex.Encode(encoded[:], sum)
+	return string(encoded[:])
+}
+
+func encodeSHA1Base64(sum []byte) string {
+	var encoded [28]byte
+	base64.StdEncoding.Encode(encoded[:], sum)
+	return string(encoded[:])
+}
+
 func (e *Engine) stage(ctx context.Context, j *job) (result error) {
 	dir := filepath.Join(e.store.dir, "staging")
 	e.store.staging.Lock()
@@ -71,7 +83,11 @@ func (e *Engine) stage(ctx context.Context, j *job) (result error) {
 	if err != nil {
 		return err
 	}
-	digest, checksum := hex.EncodeToString(m.Sum(nil)), base64.StdEncoding.EncodeToString(s.Sum(nil))
+	var md5Sum [md5.Size]byte
+	var sha1Sum [sha1.Size]byte
+	m.Sum(md5Sum[:0])
+	s.Sum(sha1Sum[:0])
+	digest, checksum := encodeMD5Hex(md5Sum[:]), encodeSHA1Base64(sha1Sum[:])
 	if original.direct {
 		// A mounted original must still be the bytes the source recorded. A
 		// mutation during the read, or a stale mapping, is a changed source:

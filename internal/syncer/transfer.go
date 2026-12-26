@@ -24,6 +24,7 @@ type job struct {
 	read     string // "direct" or "api" once an original is opened
 	xferFrom string // the ledger state the drain snapshot selected this job in
 	scope    string // the rule scope captured with the drain snapshot
+	idHash   string // anonymized identity reused by the outcome log
 }
 
 const eligibleSQL = `(EXISTS(SELECT 1 FROM scope_assets m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
