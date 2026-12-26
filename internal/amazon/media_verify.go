@@ -168,6 +168,10 @@ var explicitSizeDecoders = sync.Pool{New: func() any {
 	return pooled
 }}
 
+func jsonKeyEqual(name, exact string) bool {
+	return name == exact || strings.EqualFold(name, exact)
+}
+
 // scanExplicitSize walks the object once and keeps only the strict size scalar;
 // unrelated values are skipped without decoding them into Go values.
 func scanExplicitSize(dec *jsontext.Decoder) (int64, bool) {
@@ -182,7 +186,7 @@ func scanExplicitSize(dec *jsontext.Decoder) (int64, bool) {
 		if err != nil || key.Kind() != jsontext.KindString {
 			return 0, false
 		}
-		if key.String() != "contentProperties" {
+		if !jsonKeyEqual(key.String(), "contentProperties") {
 			if err := dec.SkipValue(); err != nil {
 				return 0, false
 			}
@@ -206,7 +210,7 @@ func scanExplicitSize(dec *jsontext.Decoder) (int64, bool) {
 			if err != nil || key.Kind() != jsontext.KindString {
 				return 0, false
 			}
-			if key.String() != "size" {
+			if !jsonKeyEqual(key.String(), "size") {
 				if err := dec.SkipValue(); err != nil {
 					return 0, false
 				}
