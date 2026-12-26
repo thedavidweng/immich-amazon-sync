@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
@@ -52,7 +51,7 @@ type workflowResponse struct {
 // rather than a protocol violation. The identity and ownership comparison in
 // the manager still treats the decoded empty string as "no description".
 func (w workflowResponse) workflow() (workflow.Workflow, error) {
-	if !uuid.MatchString(w.ID) {
+	if !isUUIDv4(w.ID) {
 		return workflow.Workflow{}, &bridge.Error{Code: bridge.Protocol}
 	}
 	switch w.Trigger {
@@ -109,8 +108,7 @@ func (w *Workflows) Capability(ctx context.Context) (workflow.Capability, error)
 		return workflow.Capability{}, err
 	}
 	capability := workflow.Capability{Version: version}
-	major, _, _ := strings.Cut(version, ".")
-	number, err := strconv.Atoi(major)
+	number, err := versionMajor(version)
 	if err != nil {
 		return workflow.Capability{}, &bridge.Error{Code: bridge.Protocol}
 	}
@@ -178,7 +176,7 @@ func (w *Workflows) List(ctx context.Context) ([]workflow.Workflow, error) {
 }
 
 func (w *Workflows) Get(ctx context.Context, id string) (workflow.Workflow, error) {
-	if !uuid.MatchString(id) {
+	if !isUUIDv4(id) {
 		return workflow.Workflow{}, &bridge.Error{Code: bridge.Protocol}
 	}
 	var response workflowResponse
@@ -209,7 +207,7 @@ func (w *Workflows) Create(ctx context.Context, spec workflow.Workflow) (workflo
 }
 
 func (w *Workflows) Update(ctx context.Context, id string, spec workflow.Workflow) (workflow.Workflow, error) {
-	if !uuid.MatchString(id) {
+	if !isUUIDv4(id) {
 		return workflow.Workflow{}, &bridge.Error{Code: bridge.Protocol}
 	}
 	var response workflowResponse
@@ -231,7 +229,7 @@ func (w *Workflows) Update(ctx context.Context, id string, spec workflow.Workflo
 }
 
 func (w *Workflows) Delete(ctx context.Context, id string) error {
-	if !uuid.MatchString(id) {
+	if !isUUIDv4(id) {
 		return &bridge.Error{Code: bridge.Protocol}
 	}
 	resp, err := w.client.requestStatus(ctx, http.MethodDelete, "/workflows/"+id, nil, http.StatusNoContent)
@@ -245,7 +243,7 @@ func (w *Workflows) Delete(ctx context.Context, id string) error {
 }
 
 func (w *Workflows) Logs(ctx context.Context, id string, limit int) ([]workflow.LogEntry, error) {
-	if !uuid.MatchString(id) || limit < 1 || limit > 100 {
+	if !isUUIDv4(id) || limit < 1 || limit > 100 {
 		return nil, &bridge.Error{Code: bridge.Protocol}
 	}
 	var response []struct {
