@@ -222,7 +222,9 @@ func scanExplicitSize(dec *jsontext.Decoder) (int64, bool) {
 			}
 			var parsed strictInt64
 			if parsed.UnmarshalJSON(raw) != nil {
-				return 0, false
+				size = 0
+				present = false
+				continue
 			}
 			size = int64(parsed)
 			present = true
