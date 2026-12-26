@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 )
 
 func (e *Engine) desiredMembers(ctx context.Context, j *albumJob) ([]string, error) {
@@ -54,32 +55,32 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 		return errors.New("storage_unavailable")
 	}
 	defer func() { _ = tx.Rollback() }()
-	// The owned rows cross the database boundary as one aggregated payload:
-	// per-row Scan decoding dominates large albums otherwise.
-	var payload string
-	err = tx.QueryRowContext(ctx, `SELECT coalesce(json_group_array(json_array(node_id,state)),'[]')
-		FROM memberships WHERE account_id=? AND scope=? AND owned=1`,
-		e.opts.AccountID, j.scope).Scan(&payload)
+	rows, err := tx.QueryContext(ctx, `SELECT node_id,state FROM memberships
+		WHERE account_id=? AND scope=? AND owned=1`, e.opts.AccountID, j.scope)
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
-	var pairs [][2]string
-	if err = json.Unmarshal([]byte(payload), &pairs); err != nil {
+	existing := make(map[string]string)
+	for rows.Next() {
+		var id, state string
+		if err = rows.Scan(&id, &state); err != nil {
+			break
+		}
+		existing[id] = state
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
 		return errors.New("storage_unavailable")
-	}
-	existing := make(map[string]string, len(pairs))
-	for _, pair := range pairs {
-		existing[pair[0]] = pair[1]
-	}
-	desiredSet := make(map[string]bool, len(desired))
-	for _, id := range desired {
-		desiredSet[id] = true
 	}
 	var removed []string
 	planned := 0
 	if j.complete {
+		sortedDesired := desired
+		if !slices.IsSorted(sortedDesired) {
+			sortedDesired = append([]string(nil), desired...)
+			slices.Sort(sortedDesired)
+		}
 		for id := range existing {
-			if desiredSet[id] {
+			if _, ok := slices.BinarySearch(sortedDesired, id); ok {
 				continue
 			}
 			removed = append(removed, id)
@@ -94,7 +95,7 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 			return errors.New("membership_guard")
 		}
 	}
-	if err = e.planWriteBatch(ctx, tx, j, desired, existing, desiredSet, actual, removed); err != nil {
+	if err = e.planWriteBatch(ctx, tx, j, desired, existing, actual, removed); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -104,7 +105,7 @@ func (e *Engine) planMembers(ctx context.Context, j *albumJob, desired []string,
 }
 
 func (e *Engine) planWriteBatch(ctx context.Context, tx *sql.Tx, j *albumJob, desired []string,
-	existing map[string]string, desiredSet, actual map[string]bool, removed []string) error {
+	existing map[string]string, actual map[string]bool, removed []string) error {
 	if len(removed) > 0 {
 		removedJSON, err := reconcileJSONSet(removed)
 		if err != nil {

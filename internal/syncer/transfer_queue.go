@@ -2,11 +2,13 @@ package syncer
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // xferDrainState is the drain-local view of the transfer queue and the ledger
@@ -20,25 +22,41 @@ type xferDrainState struct {
 	stagedOrder bool
 	countMu     sync.Mutex
 	counts      Status
+	scopeHashes map[string]string
 }
 
-// xferDrains keys the active drain state by engine because the Engine struct
-// itself is shared with sibling workers that must not change here.
-var xferDrains sync.Map
+const xferSelectWhere = `account_id=? AND state IN ('pending','staged','deferred','unconfirmed','failed')
+	AND next_at<=? AND a.attempts<? AND error_code!='source_changed' AND (state!='deferred' OR ?)
+	AND (state='unconfirmed' OR ` + videoHoldSQL + `)
+	AND `
 
-func xferStateFor(e *Engine) *xferDrainState {
-	if state, ok := xferDrains.Load(e); ok {
-		return state.(*xferDrainState)
+const xferSelectColumns = `SELECT id,metadata,state,stage_name,md5,sha1,size,node_id,attempts FROM assets a
+	WHERE `
+
+func xferSelectQueries(e *Engine) (normal, staged, unstaged string) {
+	where := xferSelectWhere + e.eligibleSQL()
+	normal = xferSelectColumns + where + ` ORDER BY priority DESC,id LIMIT ?`
+	staged = xferSelectColumns + where + ` AND stage_name!='' ORDER BY priority DESC,id LIMIT ?`
+	unstaged = xferSelectColumns + where + ` AND stage_name='' ORDER BY priority DESC,id LIMIT ?`
+	return normal, staged, unstaged
+}
+
+func xferPrepare(ctx context.Context, e *Engine, query string) (*sql.Stmt, error) {
+	if cached, ok := e.store.prep.Load(query); ok {
+		return cached.(*sql.Stmt), nil
 	}
-	state, _ := xferDrains.LoadOrStore(e, &xferDrainState{})
-	return state.(*xferDrainState)
+	stmt, err := e.store.db.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if actual, loaded := e.store.prep.LoadOrStore(query, stmt); loaded {
+		_ = stmt.Close()
+		return actual.(*sql.Stmt), nil
+	}
+	return stmt, nil
 }
 
-// xferSelect reads the bounded candidate rows once, in drain dispatch order.
-// Rows are unmarshalled upfront so a corrupt row is skipped exactly once
-// rather than on every dispatch.
-func xferSelect(ctx context.Context, e *Engine) []*job {
-	now := e.opts.Now()
+func xferSelectArgs(e *Engine, now time.Time) []any {
 	deferAllowed := 0
 	if e.windowOpen(now) {
 		deferAllowed = 1
@@ -47,31 +65,70 @@ func xferSelect(ctx context.Context, e *Engine) []*job {
 	if e.videoHold.Load() {
 		videoHold = 1
 	}
-	rows, err := e.store.db.QueryContext(ctx, `SELECT id,metadata,state,stage_name,md5,sha1,size,node_id,attempts FROM assets a
-		WHERE account_id=? AND state IN ('pending','staged','deferred','unconfirmed','failed') AND next_at<=? AND `+e.attemptLimit("")+`
-		AND error_code!='source_changed' AND (state!='deferred' OR ?)
-		AND (state='unconfirmed' OR `+videoHoldSQL+`)
-		AND `+e.eligibleSQL()+` ORDER BY (? AND stage_name!='') DESC,priority DESC,id LIMIT 64`,
-		e.opts.AccountID, now.UnixMilli(), deferAllowed, videoHold, e.stagingBusy.Load())
-	if err != nil {
-		return nil
-	}
+	return []any{e.opts.AccountID, now.UnixMilli(), e.opts.MaxAttempts, deferAllowed, videoHold}
+}
+
+func xferScanJobs(rows *sql.Rows) ([]*job, int, error) {
 	var jobs []*job
+	count := 0
+	var scanErr error
 	for rows.Next() {
+		count++
 		var j job
 		var metadata string
-		if err = rows.Scan(&j.id, &metadata, &j.state, &j.stage, &j.md5, &j.sha1, &j.size, &j.node, &j.attempts); err != nil {
+		if scanErr = rows.Scan(&j.id, &metadata, &j.state, &j.stage, &j.md5, &j.sha1, &j.size, &j.node, &j.attempts); scanErr != nil {
 			break
 		}
-		if err = json.Unmarshal([]byte(metadata), &j.asset); err != nil {
-			err = nil
+		if scanErr = json.Unmarshal([]byte(metadata), &j.asset); scanErr != nil {
+			scanErr = nil
 			continue
 		}
 		j.xferFrom = j.state
 		jobs = append(jobs, &j)
 	}
-	if errors.Join(err, rows.Err(), rows.Close()) != nil {
+	if err := errors.Join(scanErr, rows.Err(), rows.Close()); err != nil {
+		return nil, 0, err
+	}
+	return jobs, count, nil
+}
+
+func xferSelectQuery(ctx context.Context, e *Engine, query string, args []any, limit int) ([]*job, int, error) {
+	stmt, err := xferPrepare(ctx, e, query)
+	if err != nil {
+		return nil, 0, err
+	}
+	queryArgs := append(append([]any(nil), args...), limit)
+	rows, err := stmt.QueryContext(ctx, queryArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	return xferScanJobs(rows)
+}
+
+// xferSelect reads the bounded candidate rows once, in drain dispatch order.
+// Rows are unmarshalled upfront so a corrupt row is skipped exactly once
+// rather than on every dispatch.
+func xferSelect(ctx context.Context, e *Engine) []*job {
+	args := xferSelectArgs(e, e.opts.Now())
+	normal, staged, unstaged := xferSelectQueries(e)
+	if !e.stagingBusy.Load() {
+		jobs, _, err := xferSelectQuery(ctx, e, normal, args, 64)
+		if err != nil {
+			return nil
+		}
+		xferScopes(ctx, e, jobs)
+		return jobs
+	}
+	jobs, count, err := xferSelectQuery(ctx, e, staged, args, 64)
+	if err != nil {
 		return nil
+	}
+	if count < 64 {
+		rest, _, restErr := xferSelectQuery(ctx, e, unstaged, args, 64-count)
+		if restErr != nil {
+			return nil
+		}
+		jobs = append(jobs, rest...)
 	}
 	xferScopes(ctx, e, jobs)
 	return jobs
@@ -93,25 +150,32 @@ func xferScopes(ctx context.Context, e *Engine, jobs []*job) {
 	for _, j := range jobs {
 		args = append(args, j.id)
 	}
-	rows, err := e.store.db.QueryContext(ctx, `SELECT asset_id,min(scope) FROM (
+	query := `SELECT asset_id,min(scope) FROM (
 		SELECT m.asset_id,m.scope FROM scope_assets m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
-		WHERE m.account_id=? AND m.asset_id IN (`+marks+`) AND r.active=1 AND m.generation=r.generation
+		WHERE m.account_id=? AND m.asset_id IN (` + marks + `) AND r.active=1 AND m.generation=r.generation
 		UNION ALL SELECT m.asset_id,m.scope FROM signals m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
-		WHERE m.account_id=? AND m.asset_id IN (`+marks+`) AND r.active=1 AND m.generation=r.generation)
-		GROUP BY asset_id`, args...)
+		WHERE m.account_id=? AND m.asset_id IN (` + marks + `) AND r.active=1 AND m.generation=r.generation)
+		GROUP BY asset_id`
+	stmt, err := xferPrepare(ctx, e, query)
+	if err != nil {
+		return
+	}
+	rows, err := stmt.QueryContext(ctx, args...)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
+	byID := make(map[string]*job, len(jobs))
+	for _, j := range jobs {
+		byID[j.id] = j
+	}
 	for rows.Next() {
 		var id, scope string
 		if err := rows.Scan(&id, &scope); err != nil {
 			return
 		}
-		for _, j := range jobs {
-			if j.id == id {
-				j.scope = scope
-			}
+		if j := byID[id]; j != nil {
+			j.scope = scope
 		}
 	}
 }
@@ -131,7 +195,7 @@ func xferRefreshSnapshot(ctx context.Context, e *Engine, state *xferDrainState) 
 // xferInstallSnapshot selects the bounded candidate snapshot once at drain
 // start and freezes the ledger counts every job outcome is logged against.
 func xferInstallSnapshot(ctx context.Context, e *Engine) {
-	state := xferStateFor(e)
+	state := &e.drainState
 	xferRefreshSnapshot(ctx, e, state)
 	state.countMu.Lock()
 	state.counts, _ = e.summary(ctx)
@@ -149,7 +213,6 @@ func xferHintsPending(ctx context.Context, e *Engine) bool {
 
 func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 	xferInstallSnapshot(ctx, e)
-	defer xferDrains.Delete(e)
 	var selectMu sync.Mutex
 	var windowClosed atomic.Bool
 	results := make(chan error, 64+e.opts.Workers)
@@ -171,7 +234,7 @@ func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 				// still processed here, so either probe proving a hint existed
 				// means the queue may have mutated and the snapshot is stale.
 				if err == nil && (before || xferHintsPending(ctx, e)) {
-					xferRefreshSnapshot(ctx, e, xferStateFor(e))
+					xferRefreshSnapshot(ctx, e, &e.drainState)
 				}
 				var j *job
 				if err == nil && len(attempted) < 64 {
@@ -211,7 +274,7 @@ func (e *Engine) drain(ctx context.Context, attempted map[string]bool) error {
 // Once staging contention appears, rows already holding a staged original jump
 // the remaining queue: they release the budget the other rows are waiting for.
 func (e *Engine) nextJob(ctx context.Context, attempted map[string]bool) (*job, error) {
-	state := xferStateFor(e)
+	state := &e.drainState
 	state.queueMu.Lock()
 	built := state.built
 	state.queueMu.Unlock()

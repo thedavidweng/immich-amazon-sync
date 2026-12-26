@@ -28,6 +28,9 @@ type Engine struct {
 	// stagingBusy records contention in the current run so staged holders
 	// are dispatched first; otherwise priority order is unchanged.
 	stagingBusy atomic.Bool
+	drainState  xferDrainState
+	hashOnce    sync.Once
+	accountHash string
 	direct      *direct.Set
 }
 

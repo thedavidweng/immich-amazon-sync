@@ -78,7 +78,11 @@ func Open(dataDir string) (*Store, error) {
 			CREATE INDEX IF NOT EXISTS assets_md5_size ON assets(account_id,md5,size);
 			CREATE INDEX IF NOT EXISTS assets_node_state ON assets(account_id,node_id,state);
 			CREATE INDEX IF NOT EXISTS assets_exclusion ON assets(account_id,state,exclusion);
-			CREATE INDEX IF NOT EXISTS live_pairs_companion ON live_pairs(account_id,companion_id)`)
+			CREATE INDEX IF NOT EXISTS live_pairs_companion ON live_pairs(account_id,companion_id);
+			CREATE INDEX IF NOT EXISTS assets_dispatch_order ON assets(account_id,priority DESC,id)
+			WHERE state IN ('pending','staged','deferred','unconfirmed','failed') AND error_code!='source_changed';
+			CREATE INDEX IF NOT EXISTS assets_staged_dispatch ON assets(account_id,priority DESC,id)
+			WHERE state IN ('pending','staged','deferred','unconfirmed','failed') AND error_code!='source_changed' AND stage_name!=''`)
 	}
 	if err == nil {
 		_, err = s.db.Exec("UPDATE assets SET state='unconfirmed',error_code='upload_unconfirmed' WHERE state='running'")
