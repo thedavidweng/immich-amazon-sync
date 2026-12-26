@@ -1,7 +1,9 @@
 package immich_test
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,15 +14,44 @@ import (
 	"github.com/thedavidweng/immich-amazon-sync/internal/immich"
 )
 
+func benchmarkMultiPageAssets(w http.ResponseWriter, r *http.Request, page1, page2 []byte) {
+	var body [128]byte
+	n := 0
+	for {
+		m, err := r.Body.Read(body[n:])
+		n += m
+		if err == io.EOF {
+			break
+		}
+		if err != nil || n == len(body) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+	}
+	if bytes.Contains(body[:n], []byte(`"page":2`)) {
+		_, _ = w.Write(page2)
+		return
+	}
+	_, _ = w.Write(page1)
+}
+
+func benchmarkAssetPage(page int, next string) []byte {
+	id := fmt.Sprintf("%08d-1111-4111-8111-111111111111", page)
+	asset := strings.ReplaceAll(photoJSON, assetID, id)
+	return []byte(fmt.Sprintf(`{"assets":{"count":1,"items":[%s],"nextPage":%s}}`, asset, next))
+}
+
 func BenchmarkImmichAssetsMultiPage(b *testing.B) {
 	var versions atomic.Int32
+	page1 := benchmarkAssetPage(1, `"2"`)
+	page2 := benchmarkAssetPage(2, "null")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/server/version" {
 			versions.Add(1)
 			_, _ = fmt.Fprint(w, `{"major":3,"minor":0,"patch":0}`)
 			return
 		}
-		multiPageAssets(w, r)
+		benchmarkMultiPageAssets(w, r, page1, page2)
 	}))
 	b.Cleanup(srv.Close)
 	c, err := immich.New(srv.URL, "secret")

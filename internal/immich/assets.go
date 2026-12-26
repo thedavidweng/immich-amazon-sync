@@ -236,7 +236,8 @@ func (c *Client) assetsPage(ctx context.Context, scope bridge.Scope, cursor, vis
 	var response struct {
 		Assets metadataAssetsResponse `json:"assets"`
 	}
-	if err := c.json(ctx, http.MethodPost, "/search/metadata", payload, &response); err != nil {
+	data := payload.appendJSON(make([]byte, 0, 96))
+	if err := c.jsonStatusData(ctx, http.MethodPost, "/search/metadata", data, &response, http.StatusOK); err != nil {
 		return bridge.Page{}, err
 	}
 	a := response.Assets

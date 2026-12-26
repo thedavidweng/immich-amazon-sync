@@ -173,21 +173,31 @@ func (c *Client) request(ctx context.Context, method, path string, payload any) 
 	return c.requestStatus(ctx, method, path, payload, http.StatusOK)
 }
 
-// requestStatus accepts only the listed success statuses. Every other response
-// becomes a finite error; response bodies never reach callers or logs.
-func (c *Client) requestStatus(ctx context.Context, method, path string, payload any, allowed ...int) (*http.Response, error) {
-	var data []byte
-	if payload != nil {
-		if search, ok := payload.(metadataSearchRequest); ok {
-			data = search.appendJSON(make([]byte, 0, 96))
-		} else {
-			encoded, err := jsonv2.Marshal(payload)
-			if err != nil {
-				return nil, &bridge.Error{Code: bridge.Protocol}
-			}
-			data = encoded
-		}
+func encodePayload(payload any) ([]byte, error) {
+	if payload == nil {
+		return nil, nil
 	}
+	if search, ok := payload.(metadataSearchRequest); ok {
+		return search.appendJSON(make([]byte, 0, 96)), nil
+	}
+	encoded, err := jsonv2.Marshal(payload)
+	if err != nil {
+		return nil, &bridge.Error{Code: bridge.Protocol}
+	}
+	return encoded, nil
+}
+
+func (c *Client) requestStatus(ctx context.Context, method, path string, payload any, allowed ...int) (*http.Response, error) {
+	data, err := encodePayload(payload)
+	if err != nil {
+		return nil, err
+	}
+	return c.requestStatusData(ctx, method, path, data, allowed...)
+}
+
+// requestStatusData accepts only the listed success statuses. Every other
+// response becomes a finite error; response bodies never reach callers or logs.
+func (c *Client) requestStatusData(ctx context.Context, method, path string, data []byte, allowed ...int) (*http.Response, error) {
 	resp, err := c.http.Do(c.newRequest(ctx, method, path, data))
 	if err != nil {
 		return nil, readError(ctx)
@@ -253,9 +263,17 @@ func (c *Client) json(ctx context.Context, method, path string, payload, out any
 }
 
 func (c *Client) jsonStatus(ctx context.Context, method, path string, payload, out any, allowed ...int) error {
+	data, err := encodePayload(payload)
+	if err != nil {
+		return err
+	}
+	return c.jsonStatusData(ctx, method, path, data, out, allowed...)
+}
+
+func (c *Client) jsonStatusData(ctx context.Context, method, path string, data []byte, out any, allowed ...int) error {
 	metadataCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	resp, err := c.requestStatus(metadataCtx, method, path, payload, allowed...)
+	resp, err := c.requestStatusData(metadataCtx, method, path, data, allowed...)
 	if err != nil {
 		if ctx.Err() == nil && metadataCtx.Err() != nil {
 			return &bridge.Error{Code: bridge.Unavailable}
