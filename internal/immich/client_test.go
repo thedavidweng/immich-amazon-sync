@@ -141,13 +141,22 @@ func TestOriginalStreamsWithCallerCancellation(t *testing.T) {
 func TestMalformedPagesCannotProveCompletion(t *testing.T) {
 	for name, response := range map[string]string{
 		"missing-envelope": `{}`, "null-envelope": `{"assets":null}`,
-		"missing-count":   `{"assets":{"items":[],"nextPage":null}}`,
-		"missing-token":   `{"assets":{"count":0,"items":[]}}`,
-		"wrong-count":     `{"assets":{"count":2,"items":[` + photoJSON + `],"nextPage":null}}`,
-		"numeric-token":   `{"assets":{"count":1,"items":[` + photoJSON + `],"nextPage":2}}`,
-		"repeated-token":  `{"assets":{"count":1,"items":[` + photoJSON + `],"nextPage":"1"}}`,
-		"empty-with-more": `{"assets":{"count":0,"items":[],"nextPage":"2"}}`,
-		"duplicate-id":    `{"assets":{"count":2,"items":[` + photoJSON + `,` + photoJSON + `],"nextPage":null}}`,
+		"missing-count":        `{"assets":{"items":[],"nextPage":null}}`,
+		"missing-token":        `{"assets":{"count":0,"items":[]}}`,
+		"wrong-count":          `{"assets":{"count":2,"items":[` + photoJSON + `],"nextPage":null}}`,
+		"numeric-token":        `{"assets":{"count":1,"items":[` + photoJSON + `],"nextPage":2}}`,
+		"repeated-token":       `{"assets":{"count":1,"items":[` + photoJSON + `],"nextPage":"1"}}`,
+		"empty-with-more":      `{"assets":{"count":0,"items":[],"nextPage":"2"}}`,
+		"duplicate-id":         `{"assets":{"count":2,"items":[` + photoJSON + `,` + photoJSON + `],"nextPage":null}}`,
+		"null-items":           `{"assets":{"count":0,"items":null,"nextPage":null}}`,
+		"fractional-count":     `{"assets":{"count":1.5,"items":[],"nextPage":null}}`,
+		"leading-zero-count":   `{"assets":{"count":01,"items":[],"nextPage":null}}`,
+		"trailing-comma":       `{"assets":{"count":0,"items":[],"nextPage":null,}}`,
+		"trailing-item-comma":  `{"assets":{"count":1,"items":[` + photoJSON + `,],"nextPage":null}}`,
+		"trailing-asset-comma": `{"assets":{"count":1,"items":[` + photoJSON[:len(photoJSON)-1] + `,}],"nextPage":null}}`,
+		"trailing-garbage":     `{"assets":{"count":0,"items":[],"nextPage":null}}x`,
+		"bad-unknown-value":    `{"assets":{"count":0,"items":[],"nextPage":null},"extra":{"bad":]}}`,
+		"bad-string-escape":    `{"assets":{"count":1,"items":[` + strings.Replace(photoJSON, `"type":"IMAGE"`, `"type":"IMA\qE"`, 1) + `],"nextPage":null}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -164,6 +173,31 @@ func TestMalformedPagesCannotProveCompletion(t *testing.T) {
 				t.Fatal("malformed page certified completion")
 			}
 		})
+	}
+}
+
+func TestMetadataEnvelopeCompatibility(t *testing.T) {
+	response := `{
+		"ignored":{"nested":[null,true,false,0.25,"x",{"escaped":"\u0026"}]},
+		"\u0061ssets":{
+			"Count":1,
+			"Items":[` + photoJSON + `],
+			"NextPage":2,"NextPage":null,
+			"unknown":[{"nested":true},"x",-1.25e2]
+		}
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/server/version" {
+			_, _ = fmt.Fprint(w, `{"major":3,"minor":3,"patch":4}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, response)
+	}))
+	defer srv.Close()
+	c, _ := immich.New(srv.URL, "secret")
+	page, err := c.Assets(t.Context(), bridge.Scope{Library: true}, "")
+	if err != nil || len(page.Assets) != 1 || page.Next != "" || page.Assets[0].ID != assetID {
+		t.Fatalf("compatible envelope: %+v %v", page, err)
 	}
 }
 
@@ -448,8 +482,17 @@ func TestAssetJSONCompatibilityEdges(t *testing.T) {
 		size    int64
 		tags    int
 	}{
-		"escaped asset key":          {strings.Replace(photoJSON, `"id":`, `"\u0069d":`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 0},
-		"case-insensitive asset key": {strings.Replace(photoJSON, `"id":`, `"ID":`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 0},
+		"escaped asset key":               {strings.Replace(photoJSON, `"id":`, `"\u0069d":`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 0},
+		"case-insensitive asset key":      {strings.Replace(photoJSON, `"id":`, `"ID":`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 0},
+		"case-insensitive long asset key": {strings.Replace(photoJSON, `"originalFileName":`, `"originalFilename":`, 1), "photo.heic", "2026-10-01T12:00:00Z", 3, 0},
+		"duplicate invalid tags replaced": {
+			strings.Replace(photoJSON, anchor, `"tags":{},`+tag+`,`+anchor, 1),
+			"photo.heic", "2026-10-01T12:00:00Z", 3, 1,
+		},
+		"duplicate numeric library replaced": {
+			strings.Replace(photoJSON, `"libraryId":null`, `"libraryId":3,"libraryId":null`, 1),
+			"photo.heic", "2026-10-01T12:00:00Z", 3, 0,
+		},
 		"duplicate null string keeps prior value": {
 			strings.Replace(photoJSON, `"originalFileName":"photo.heic"`, `"originalFileName":"first.heic","originalFileName":null`, 1),
 			"first.heic", "2026-10-01T12:00:00Z", 3, 0,
@@ -492,16 +535,18 @@ func TestAssetJSONCompatibilityEdges(t *testing.T) {
 
 func TestMalformedOptionalAssetMetadataIsRejected(t *testing.T) {
 	for name, body := range map[string]string{
-		"negative size":       strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":-1`, 1),
-		"fractional size":     strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":3.5`, 1),
-		"overflow size":       strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":9223372036854775808`, 1),
-		"null offline":        strings.Replace(photoJSON, `"isOffline":false`, `"isOffline":null`, 1),
-		"string trashed":      strings.Replace(photoJSON, `"isTrashed":false`, `"isTrashed":"false"`, 1),
-		"numeric library":     strings.Replace(photoJSON, `"libraryId":null`, `"libraryId":3`, 1),
-		"short checksum":      strings.Replace(photoJSON, `"checksum":"qZk+NkcGgWq6PiVxeFDCbJzQ2J0="`, `"checksum":"qZk+NkcGgWq6PiVxeFDCbJzQ2J"`, 1),
-		"leap second":         strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:60Z"`, 1),
-		"bad timezone minute": strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:00+02:60"`, 1),
-		"bad timezone hour":   strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:00+24:00"`, 1),
+		"negative size":                    strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":-1`, 1),
+		"fractional size":                  strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":3.5`, 1),
+		"overflow size":                    strings.Replace(photoJSON, `"fileSizeInByte":3`, `"fileSizeInByte":9223372036854775808`, 1),
+		"null offline":                     strings.Replace(photoJSON, `"isOffline":false`, `"isOffline":null`, 1),
+		"string trashed":                   strings.Replace(photoJSON, `"isTrashed":false`, `"isTrashed":"false"`, 1),
+		"numeric library":                  strings.Replace(photoJSON, `"libraryId":null`, `"libraryId":3`, 1),
+		"object tags":                      strings.Replace(photoJSON, `"libraryId":null`, `"libraryId":null,"tags":{}`, 1),
+		"duplicate valid then object tags": strings.Replace(photoJSON, `"libraryId":null`, `"libraryId":null,"tags":[],"tags":{}`, 1),
+		"short checksum":                   strings.Replace(photoJSON, `"checksum":"qZk+NkcGgWq6PiVxeFDCbJzQ2J0="`, `"checksum":"qZk+NkcGgWq6PiVxeFDCbJzQ2J"`, 1),
+		"leap second":                      strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:60Z"`, 1),
+		"bad timezone minute":              strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:00+02:60"`, 1),
+		"bad timezone hour":                strings.Replace(photoJSON, `"fileCreatedAt":"2026-10-01T12:00:00Z"`, `"fileCreatedAt":"2026-10-01T12:00:00+24:00"`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

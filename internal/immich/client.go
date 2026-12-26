@@ -300,6 +300,27 @@ func (c *Client) jsonStatusData(ctx context.Context, method, path string, data [
 	return nil
 }
 
+const maxPooledMetadataBody = 4 << 20
+
+var metadataBodyPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func readMetadataBody(resp *http.Response) ([]byte, *bytes.Buffer, error) {
+	buf := metadataBodyPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if resp.ContentLength > 0 && resp.ContentLength <= maxPooledMetadataBody {
+		buf.Grow(int(resp.ContentLength))
+	}
+	_, err := buf.ReadFrom(resp.Body)
+	return buf.Bytes(), buf, err
+}
+
+func releaseMetadataBody(buf *bytes.Buffer) {
+	if buf.Cap() <= maxPooledMetadataBody {
+		buf.Reset()
+		metadataBodyPool.Put(buf)
+	}
+}
+
 func readError(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()

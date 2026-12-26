@@ -2,6 +2,7 @@ package immich
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -127,6 +128,10 @@ type metadataAssetsResponse struct {
 	NextPage requiredNullableString `json:"nextPage"`
 }
 
+type metadataSearchResponse struct {
+	Assets metadataAssetsResponse `json:"assets"`
+}
+
 type metadataSearchRequest struct {
 	Page         int      `json:"page"`
 	Size         int      `json:"size"`
@@ -233,15 +238,34 @@ func (c *Client) assetsPage(ctx context.Context, scope bridge.Scope, cursor, vis
 	if !scope.UpdatedAfter.IsZero() {
 		payload.UpdatedAfter = scope.UpdatedAfter.UTC().Format(time.RFC3339Nano)
 	}
-	var response struct {
-		Assets metadataAssetsResponse `json:"assets"`
-	}
+	var response metadataSearchResponse
 	data := payload.appendJSON(make([]byte, 0, 96))
-	if err := c.jsonStatusData(ctx, http.MethodPost, "/search/metadata", data, &response, http.StatusOK); err != nil {
+	metadataCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	resp, err := c.requestStatusData(metadataCtx, http.MethodPost, "/search/metadata", data, http.StatusOK)
+	if err != nil {
+		if ctx.Err() == nil && metadataCtx.Err() != nil {
+			return bridge.Page{}, &bridge.Error{Code: bridge.Unavailable}
+		}
 		return bridge.Page{}, err
 	}
+	defer func() { _ = resp.Body.Close() }()
+	body, bodyBuffer, err := readMetadataBody(resp)
+	if err == nil {
+		err = decodeMetadataSearchResponse(body, &response)
+	}
+	releaseMetadataBody(bodyBuffer)
+	if err != nil {
+		if ctx.Err() != nil {
+			return bridge.Page{}, ctx.Err()
+		}
+		if metadataCtx.Err() != nil {
+			return bridge.Page{}, &bridge.Error{Code: bridge.Unavailable}
+		}
+		return bridge.Page{}, fmt.Errorf("%w: %w", &bridge.Error{Code: bridge.Protocol}, errDecode)
+	}
 	a := response.Assets
-	if !a.Count.present || !a.Items.present || a.Count.value != len(a.Items.values) || len(a.Items.values) > 250 || !a.NextPage.present {
+	if !a.Count.present || !a.Items.present || a.Count.value != len(a.Items.values) || len(a.Items.values) > 250 || !a.NextPage.present || a.NextPage.invalid {
 		return bridge.Page{}, &bridge.Error{Code: bridge.Protocol}
 	}
 	result := bridge.Page{Assets: make([]bridge.Asset, 0, len(a.Items.values))}
