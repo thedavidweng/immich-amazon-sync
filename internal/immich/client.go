@@ -54,7 +54,6 @@ func New(baseURL, apiKey string) (*Client, error) {
 	if err != nil {
 		return nil, &bridge.Error{Code: bridge.Protocol}
 	}
-	normalized.Host = strings.TrimSuffix(normalized.Host, ":")
 	var transport http.RoundTripper
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		clone := base.Clone()
@@ -165,6 +164,13 @@ func (c *Client) newRequest(ctx context.Context, method, path string, data []byt
 	req := http.Request{
 		Method: method, URL: u, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
 		Header: headers, Body: body, Host: u.Host, ContentLength: length,
+	}
+	if data != nil {
+		req.GetBody = func() (io.ReadCloser, error) {
+			r := new(byteBody)
+			r.Reset(data)
+			return r, nil
+		}
 	}
 	return req.WithContext(ctx)
 }
