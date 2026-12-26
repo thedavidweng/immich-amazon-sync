@@ -195,7 +195,7 @@ type reconcileBatchFailureTarget struct {
 
 func (t *reconcileBatchFailureTarget) AddMembers(_ context.Context, _ string, nodes []string) error {
 	if slices.Contains(nodes, "bad") {
-		return &bridge.Error{Code: bridge.NotFound}
+		return &bridge.Error{Code: bridge.Permission}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -251,7 +251,7 @@ func TestBatchMemberFailureFallsBackToPerRowAttribution(t *testing.T) {
 		opts: Options{AccountID: "account", Now: time.Now, MaxAttempts: 5}}
 	j := &albumJob{scope: "album:scope", target: "album", generation: 1, baseline: 4, complete: true}
 	err = e.applyMembers(context.Background(), j, map[string]bool{})
-	if err == nil || err.Error() != bridge.NotFound {
+	if err == nil || err.Error() != bridge.Permission {
 		t.Fatalf("apply error=%v", err)
 	}
 	rows, err := store.db.Query(`SELECT node_id,state,error_code FROM memberships ORDER BY node_id`)
@@ -276,7 +276,7 @@ func TestBatchMemberFailureFallsBackToPerRowAttribution(t *testing.T) {
 			t.Fatalf("%s state=%v all=%v", id, states[id], states)
 		}
 	}
-	if states["bad"][0] != "unconfirmed_add" || states["bad"][1] != bridge.NotFound {
+	if states["bad"][0] != "unconfirmed_add" || states["bad"][1] != bridge.Permission {
 		t.Fatalf("bad attribution=%v all=%v", states["bad"], states)
 	}
 }

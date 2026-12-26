@@ -49,8 +49,8 @@ func membershipPatchPayload(patches []memberPatch) string {
 
 func memberBatchErrorShared(err error) bool {
 	switch errorCode(err) {
-	case bridge.Authentication, bridge.Permission, bridge.RateLimit, bridge.Quota,
-		bridge.Unavailable, bridge.Protocol, bridge.Unsupported, "canceled":
+	case bridge.Authentication, bridge.RateLimit, bridge.Quota,
+		bridge.Unavailable, bridge.Unsupported, "canceled":
 		return true
 	}
 	return false
