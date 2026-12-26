@@ -1,13 +1,13 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 	"github.com/thedavidweng/immich-amazon-sync/internal/config"
 	"github.com/thedavidweng/immich-amazon-sync/internal/immich"
+	"github.com/thedavidweng/immich-amazon-sync/internal/service"
 )
 
 func listAlbums(cmd *cobra.Command, path, accountID string, asJSON bool) error {
@@ -15,21 +15,25 @@ func listAlbums(cmd *cobra.Command, path, accountID string, asJSON bool) error {
 	if err != nil {
 		return &failure{"configuration_invalid", 2}
 	}
-	if accountID == "" && len(cfg.Accounts) != 1 {
-		return &failure{"account_required", 2}
-	}
-	var selected *config.Account
-	for i := range cfg.Accounts {
-		if accountID == cfg.Accounts[i].ID || accountID == "" {
-			if selected != nil {
-				return &failure{"configuration_invalid", 2}
+	if accountID != "" {
+		matches := 0
+		for _, account := range cfg.Accounts {
+			if account.ID == accountID {
+				matches++
 			}
-			selected = &cfg.Accounts[i]
+		}
+		if matches > 1 {
+			return &failure{"configuration_invalid", 2}
 		}
 	}
-	if selected == nil {
-		return &failure{"account_not_found", 2}
+	accounts, err := service.Accounts(cfg, accountID)
+	if err != nil {
+		return &failure{err.Error(), 2}
 	}
+	if len(accounts) != 1 {
+		return &failure{"account_required", 2}
+	}
+	selected := accounts[0]
 	key, err := selected.SourceKey()
 	if err != nil {
 		return &failure{"credentials_required", 3}
@@ -43,7 +47,7 @@ func listAlbums(cmd *cobra.Command, path, accountID string, asJSON bool) error {
 		return operational(err)
 	}
 	if asJSON {
-		return outputError(json.NewEncoder(cmd.OutOrStdout()).Encode(albums))
+		return writeJSON(cmd.OutOrStdout(), albums)
 	}
 	table := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
 	for _, album := range albums {

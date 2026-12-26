@@ -22,13 +22,7 @@ func (d *dashboard) accountAction(action string) http.HandlerFunc {
 		}
 		id := r.PathValue("id")
 		cfg := d.backend.Config()
-		index := -1
-		for i, account := range cfg.Accounts {
-			if account.ID == id {
-				index = i
-				break
-			}
-		}
+		_, index := findAccount(cfg.Accounts, id)
 		if index < 0 {
 			d.fail(w, http.StatusNotFound, "account_not_found")
 			return

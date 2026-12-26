@@ -141,7 +141,7 @@ func (p Policy) exclude(a bridge.Asset, companion bool) string {
 	if kind == "IMAGE" && !p.Includes("image") || kind == "VIDEO" && !companion && !p.Includes("video") {
 		return MediaType
 	}
-	if p.SkipRAW && kind == "IMAGE" && rawExtensions[strings.ToLower(filepath.Ext(a.Name))] {
+	if p.SkipRAW && kind == "IMAGE" && isRAWExtension(a.Name) {
 		return RAW
 	}
 	if !p.ArchivedIncluded() && a.Archived {
@@ -179,6 +179,9 @@ func (p Policy) Includes(media string) bool {
 }
 
 func mediaKind(a bridge.Asset) string {
+	if a.Kind == "IMAGE" || a.Kind == "VIDEO" {
+		return a.Kind
+	}
 	if kind := strings.ToUpper(a.Kind); kind != "" {
 		return kind
 	}
@@ -189,6 +192,22 @@ func mediaKind(a bridge.Asset) string {
 		return "VIDEO"
 	}
 	return ""
+}
+
+func isRAWExtension(name string) bool {
+	extension := filepath.Ext(name)
+	if len(extension) != 4 {
+		return false
+	}
+	var lower [4]byte
+	for i := 0; i < len(extension); i++ {
+		c := extension[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lower[i] = c
+	}
+	return rawExtensions[string(lower[:])]
 }
 
 // stableID accepts the UUID shape the pinned Immich TagResponseDto uses for

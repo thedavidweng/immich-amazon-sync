@@ -25,19 +25,24 @@ import (
 )
 
 type Service struct {
-	mu       sync.Mutex
-	cfg      config.Config
-	store    *syncer.Store
-	mux      *http.ServeMux
-	log      *slog.Logger
-	accounts map[string]*accountState
-	wake     chan struct{}
-	close    sync.Once
-	closeErr error
+	mu            sync.Mutex
+	cfg           config.Config
+	configVersion uint64
+	store         *syncer.Store
+	mux           *http.ServeMux
+	log           *slog.Logger
+	accounts      map[string]*accountState
+	wake          chan struct{}
+	close         sync.Once
+	closeErr      error
 }
 
 type accountState struct {
 	cycle         sync.Mutex
+	hash          string
+	localMu       sync.Mutex
+	local         *syncer.Engine
+	localVersion  uint64
 	digest        [32]byte
 	cancel        context.CancelFunc
 	nextReconcile time.Time
@@ -171,7 +176,16 @@ func (s *Service) Reload(cfg config.Config) error {
 		current[account.ID] = account
 		s.stateLocked(account.ID).setWindow(window)
 	}
+	configChanged := !reflect.DeepEqual(s.cfg, cfg)
+	if configChanged {
+		s.configVersion++
+	}
 	for id, state := range s.accounts {
+		if configChanged {
+			state.localMu.Lock()
+			state.local = nil
+			state.localMu.Unlock()
+		}
 		replacement, configured := current[id]
 		if configured {
 			if old, had := previous[id]; had && sameRuntimeConfig(old, replacement) {
@@ -328,7 +342,7 @@ func cloneConfig(cfg config.Config) config.Config {
 func (s *Service) stateLocked(id string) *accountState {
 	state := s.accounts[id]
 	if state == nil {
-		state = &accountState{pending: true}
+		state = &accountState{pending: true, hash: AccountHash(id)}
 		s.accounts[id] = state
 	}
 	return state
@@ -356,6 +370,30 @@ func Accounts(cfg config.Config, id string) ([]config.Account, error) {
 		return nil, errors.New("account_id_invalid")
 	}
 	return matches, nil
+}
+
+func (s *Service) selectAccounts(id string) (config.Config, []config.Account, uint64, error) {
+	s.mu.Lock()
+	cfg, version := s.cfg, s.configVersion
+	s.mu.Unlock()
+	accounts, err := Accounts(cfg, id)
+	return cfg, accounts, version, err
+}
+
+func (s *Service) localEngine(cfg config.Config, account config.Account, version uint64) (*syncer.Engine, *accountState, error) {
+	state := s.accountState(account.ID)
+	state.localMu.Lock()
+	defer state.localMu.Unlock()
+	if state.local != nil && state.localVersion == version {
+		return state.local, state, nil
+	}
+	engine, err := newLocalEngine(s.store, cfg, account, state, s.log)
+	if err != nil {
+		return nil, state, err
+	}
+	state.local = engine
+	state.localVersion = version
+	return state.local, state, nil
 }
 
 func engineOptions(cfg config.Config, account config.Account, state *accountState, logger *slog.Logger, parent string) syncer.Options {
@@ -462,7 +500,7 @@ func newLocalEngine(store *syncer.Store, cfg config.Config, account config.Accou
 
 func (s *Service) cycle(ctx context.Context, cfg config.Config, account config.Account, state *accountState, mode string) (AccountResult, error) {
 	started := time.Now()
-	result := AccountResult{Account: AccountHash(account.ID)}
+	result := AccountResult{Account: state.hash}
 	manual := false
 	if local, localErr := newLocalEngine(s.store, cfg, account, state, s.log); localErr == nil {
 		if status, statusErr := local.Status(ctx); statusErr == nil && status.PauseReason == "manual" {
@@ -545,10 +583,7 @@ func (s *Service) cycle(ctx context.Context, cfg config.Config, account config.A
 // Once runs every selected account even if another fails, retaining config order
 // in the report. Remote work runs concurrently with one cycle per account.
 func (s *Service) Once(ctx context.Context, id string) (Report, error) {
-	s.mu.Lock()
-	cfg := s.cfg
-	accounts, err := Accounts(cfg, id)
-	s.mu.Unlock()
+	cfg, accounts, _, err := s.selectAccounts(id)
 	report := Report{Accounts: make([]AccountResult, len(accounts))}
 	if err != nil {
 		return report, err
@@ -561,7 +596,7 @@ func (s *Service) Once(ctx context.Context, id string) (Report, error) {
 		s.mu.Unlock()
 		jobs.Go(func() {
 			if !state.cycle.TryLock() {
-				report.Accounts[i] = AccountResult{Account: AccountHash(account.ID), Code: "engine_busy"}
+				report.Accounts[i] = AccountResult{Account: state.hash, Code: "engine_busy"}
 				errs[i] = errors.New("engine_busy")
 				return
 			}
@@ -574,17 +609,15 @@ func (s *Service) Once(ctx context.Context, id string) (Report, error) {
 }
 
 func (s *Service) engine(ctx context.Context, id string) (*syncer.Engine, error) {
-	s.mu.Lock()
-	cfg := s.cfg
-	s.mu.Unlock()
-	accounts, err := Accounts(cfg, id)
+	cfg, accounts, version, err := s.selectAccounts(id)
 	if err != nil {
 		return nil, err
 	}
 	if id == "" || len(accounts) != 1 {
 		return nil, errors.New("account_required")
 	}
-	return newLocalEngine(s.store, cfg, accounts[0], s.accountState(accounts[0].ID), s.log)
+	engine, _, err := s.localEngine(cfg, accounts[0], version)
+	return engine, err
 }
 
 // accountState returns the shared scheduling state for one configured account.
@@ -620,10 +653,7 @@ type DeletionReport struct {
 // DeletionPlan is the read-only manifest for the next deletion pass of each
 // selected account. It never contacts the remote target and never mutates state.
 func (s *Service) DeletionPlan(ctx context.Context, id string) ([]DeletionReport, error) {
-	s.mu.Lock()
-	cfg := s.cfg
-	s.mu.Unlock()
-	accounts, err := Accounts(cfg, id)
+	cfg, accounts, version, err := s.selectAccounts(id)
 	if err != nil {
 		return nil, err
 	}
@@ -632,14 +662,14 @@ func (s *Service) DeletionPlan(ctx context.Context, id string) ([]DeletionReport
 	var jobs sync.WaitGroup
 	for i, account := range accounts {
 		jobs.Go(func() {
-			engine, err := newLocalEngine(s.store, cfg, account, s.accountState(account.ID), s.log)
+			engine, state, err := s.localEngine(cfg, account, version)
 			if err != nil {
-				reports[i] = DeletionReport{Account: AccountHash(account.ID)}
+				reports[i] = DeletionReport{Account: state.hash}
 				errs[i] = err
 				return
 			}
 			plan, err := engine.PlanDeletions(ctx)
-			reports[i] = DeletionReport{Account: AccountHash(account.ID), Plan: plan}
+			reports[i] = DeletionReport{Account: state.hash, Plan: plan}
 			errs[i] = err
 		})
 	}
