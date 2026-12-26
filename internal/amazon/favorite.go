@@ -66,16 +66,10 @@ func (c *Client) SetFavorite(ctx context.Context, content bridge.Content, nodeID
 	if err := favoriteNode(after, root, content); err != nil {
 		return &bridge.Error{Code: bridge.FavoriteUnconfirmed}
 	}
-	if _, field := favoritePresent(after); !field {
+	_, field, value, err := parseFavoriteSettings(after)
+	if err != nil || !field || value != favorite {
 		// The requested change must be visible as an explicit value; a payload
 		// without one cannot prove the write committed.
-		return &bridge.Error{Code: bridge.FavoriteUnconfirmed}
-	}
-	value, err := favoriteValue(after)
-	if err != nil {
-		return &bridge.Error{Code: bridge.FavoriteUnconfirmed}
-	}
-	if value != favorite {
 		return &bridge.Error{Code: bridge.FavoriteUnconfirmed}
 	}
 	return nil

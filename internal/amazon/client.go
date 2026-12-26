@@ -46,19 +46,24 @@ func (s metadataSDK) GetNode(ctx context.Context, id string) (*aphotos.Node, err
 	})
 }
 
-func (s metadataSDK) MoveToTrash(ctx context.Context, nodeIDs []string) error {
+func metadataVoidCall(ctx context.Context, call func(context.Context) error) error {
 	_, err := metadataCall(ctx, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, s.Client.MoveToTrash(ctx, nodeIDs)
+		return struct{}{}, call(ctx)
 	})
 	return err
 }
 
-func (s metadataSDK) SetFavorite(ctx context.Context, nodeIDs []string, favorite bool) error {
-	_, err := metadataCall(ctx, func(ctx context.Context) (struct{}, error) {
-		_, err := s.Client.SetFavorite(ctx, nodeIDs, favorite)
-		return struct{}{}, err
+func (s metadataSDK) MoveToTrash(ctx context.Context, nodeIDs []string) error {
+	return metadataVoidCall(ctx, func(ctx context.Context) error {
+		return s.Client.MoveToTrash(ctx, nodeIDs)
 	})
-	return err
+}
+
+func (s metadataSDK) SetFavorite(ctx context.Context, nodeIDs []string, favorite bool) error {
+	return metadataVoidCall(ctx, func(ctx context.Context) error {
+		_, err := s.Client.SetFavorite(ctx, nodeIDs, favorite)
+		return err
+	})
 }
 
 func (s metadataSDK) QueryNodes(ctx context.Context, opts aphotos.NodeQueryOptions) (*aphotos.Page[aphotos.Node], error) {
@@ -86,17 +91,15 @@ func (s metadataSDK) RenameNode(ctx context.Context, id, name string) (*aphotos.
 }
 
 func (s metadataSDK) AddAlbumMembers(ctx context.Context, id string, members []string) error {
-	_, err := metadataCall(ctx, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, s.Client.AddAlbumMembers(ctx, id, members)
+	return metadataVoidCall(ctx, func(ctx context.Context) error {
+		return s.Client.AddAlbumMembers(ctx, id, members)
 	})
-	return err
 }
 
 func (s metadataSDK) RemoveAlbumMembers(ctx context.Context, id string, members []string) error {
-	_, err := metadataCall(ctx, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, s.Client.RemoveAlbumMembers(ctx, id, members)
+	return metadataVoidCall(ctx, func(ctx context.Context) error {
+		return s.Client.RemoveAlbumMembers(ctx, id, members)
 	})
-	return err
 }
 
 func (s metadataSDK) ListFolders(ctx context.Context, parentID string, limit, offset int) ([]aphotos.Node, int, error) {
@@ -208,8 +211,7 @@ func (c *Client) root(ctx context.Context) (*aphotos.Node, error) {
 	cached := c.rootNode
 	c.mu.Unlock()
 	if cached != nil {
-		node := *cached
-		return &node, nil
+		return cached, nil
 	}
 	node, err := c.fetchRoot(ctx)
 	if err != nil {
@@ -218,8 +220,7 @@ func (c *Client) root(ctx context.Context) (*aphotos.Node, error) {
 	c.mu.Lock()
 	c.rootNode = node
 	c.mu.Unlock()
-	copy := *node
-	return &copy, nil
+	return node, nil
 }
 
 func (c *Client) fetchRoot(ctx context.Context) (*aphotos.Node, error) {
@@ -293,13 +294,15 @@ func classify(err error) error {
 // quotaMessage recognises an explicit capacity rejection carried by an
 // otherwise generic HTTP error class. The message is inspected only to choose a
 // finite code; it is never logged, stored or returned to a caller.
+var quotaMarkers = [...]string{
+	"quota", "storage full", "storage limit", "storage capacity",
+	"out of storage", "insufficient storage", "not enough storage",
+	"out of space", "space limit", "not enough space",
+}
+
 func quotaMessage(message string) bool {
 	lowered := strings.ToLower(message)
-	for _, marker := range []string{
-		"quota", "storage full", "storage limit", "storage capacity",
-		"out of storage", "insufficient storage", "not enough storage",
-		"out of space", "space limit", "not enough space",
-	} {
+	for _, marker := range quotaMarkers {
 		if strings.Contains(lowered, marker) {
 			return true
 		}

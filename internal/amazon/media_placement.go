@@ -47,6 +47,40 @@ func (c *Client) placed(ctx context.Context, media bridge.Node, n, root *aphotos
 	if target == "" {
 		target = root.ID
 	}
+	node := media
+	if len(n.Parents) == 1 {
+		id := n.Parents[0]
+		if id == "" {
+			return bridge.Node{}, &bridge.Error{Code: bridge.Unconfirmed}
+		}
+		kind := aphotos.NodeKindFolder
+		if id != root.ID && id != target {
+			parent, err := c.remoteNode(ctx, id)
+			if err != nil {
+				return bridge.Node{}, err
+			}
+			if parent.Status != aphotos.NodeStatusAvailable || parent.OwnerID != root.OwnerID {
+				return bridge.Node{}, &bridge.Error{Code: bridge.Unconfirmed}
+			}
+			kind = parent.Kind
+		}
+		switch kind {
+		case aphotos.NodeKindFolder:
+			if id == target {
+				if target != root.ID {
+					node.ParentID = target
+				}
+			} else {
+				node.ParentID = id
+			}
+			return node, nil
+		case aphotos.NodeKindVisualCollection:
+			node.ParentID, node.AlbumOnly = "", true
+			return node, nil
+		default:
+			return bridge.Node{}, &bridge.Error{Code: bridge.Unconfirmed}
+		}
+	}
 	var folders, albums []string
 	seen := map[string]bool{}
 	for _, id := range n.Parents {
@@ -75,7 +109,6 @@ func (c *Client) placed(ctx context.Context, media bridge.Node, n, root *aphotos
 			return bridge.Node{}, &bridge.Error{Code: bridge.Unconfirmed}
 		}
 	}
-	node := media
 	switch {
 	case slices.Contains(folders, target):
 		// The bridge represents the authenticated root as an empty parent.
