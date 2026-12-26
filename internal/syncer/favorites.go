@@ -497,7 +497,8 @@ func appendJSONString(payload []byte, value string) []byte {
 }
 
 // writeFavoriteOutcomes persists the whole parallel batch atomically. Failure
-// rows keep their prior checked_at; settled rows stamp the verification time.
+// rows keep prior checked_at and ownership evidence; -2 is an update-only
+// sentinel because observed uses -1 for unknown.
 func (e *Engine) writeFavoriteOutcomes(ctx context.Context, outcomes []reconcileFavoriteOutcome) error {
 	now := e.opts.Now()
 	updated := now.UTC().Format(time.RFC3339Nano)
@@ -522,6 +523,7 @@ func (e *Engine) writeFavoriteOutcomes(ctx context.Context, outcomes []reconcile
 			attempts = out.item.attempts + 1
 			next = now.Add(e.retryDelay(attempts-1, out.err)).UnixMilli()
 			checkedAt = 0
+			applied, observed = -2, -2
 		}
 		if count > 0 {
 			payload = append(payload, ',')
@@ -562,7 +564,9 @@ func (e *Engine) writeFavoriteOutcomes(ctx context.Context, outcomes []reconcile
 			json_extract(value,'$[6]'),json_extract(value,'$[7]'),?,json_extract(value,'$[8]')
 		FROM json_each(?) WHERE 1=1
 		ON CONFLICT(account_id,node_id) DO UPDATE SET
-			state=excluded.state,applied=excluded.applied,observed=excluded.observed,
+			state=excluded.state,
+			applied=CASE WHEN excluded.applied=-2 THEN favorites.applied ELSE excluded.applied END,
+			observed=CASE WHEN excluded.observed=-2 THEN favorites.observed ELSE excluded.observed END,
 			attempts=excluded.attempts,next_at=excluded.next_at,error_code=excluded.error_code,
 			updated_at=excluded.updated_at,
 			checked_at=CASE WHEN excluded.checked_at=0 THEN favorites.checked_at ELSE excluded.checked_at END`,
