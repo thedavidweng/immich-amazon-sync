@@ -1,14 +1,8 @@
 package immich
 
 import (
-	"bytes"
-	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
-	"errors"
 	"strings"
-	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
 )
@@ -26,8 +20,6 @@ func (a albumResponse) album() (bridge.Album, error) {
 	}
 	return bridge.Album{ID: a.ID, Name: a.Name, Count: *a.Count}, nil
 }
-
-var errInvalidJSONType = errors.New("invalid_json_type")
 
 type optionalNullableString struct {
 	present bool
@@ -110,134 +102,60 @@ func (e *optionalExifInfo) UnmarshalJSON(data []byte) error {
 		e.size = 0
 		return nil
 	}
-	if len(data) == 0 || data[0] != '{' {
+	object, err := startJSONObject(data, 0)
+	if err != nil {
 		return errInvalidJSONType
 	}
-	i := 1
 	for {
-		i = skipJSONSpace(data, i)
-		if i >= len(data) {
-			return errInvalidJSONType
-		}
-		if data[i] == '}' {
-			i++
-			break
-		}
-		n, err := scanJSONString(data[i:])
+		rawKey, value, done, err := object.next()
 		if err != nil {
 			return errInvalidJSONType
 		}
-		rawKey := data[i : i+n]
-		i += n
-		key := ""
-		switch {
-		case rawTokenIs(rawKey, `"fileSizeInByte"`):
-			key = "fileSizeInByte"
-		case hasByte(rawKey, '\\'):
+		if done {
+			break
+		}
+		isSize := false
+		if hasByte(rawKey, '\\') {
 			decoded, err := unquoteJSONString(rawKey)
 			if err != nil {
 				return errInvalidJSONType
 			}
-			if strings.EqualFold(decoded, "fileSizeInByte") {
-				key = "fileSizeInByte"
-			}
-		default:
-			if strings.EqualFold(string(rawKey[1:len(rawKey)-1]), "fileSizeInByte") {
-				key = "fileSizeInByte"
-			}
+			isSize = strings.EqualFold(decoded, "fileSizeInByte")
+		} else {
+			isSize = equalFoldASCII(rawKey[1:len(rawKey)-1], "fileSizeInByte")
 		}
-		i = skipJSONSpace(data, i)
-		if i >= len(data) || data[i] != ':' {
-			return errInvalidJSONType
-		}
-		i = skipJSONSpace(data, i+1)
-		if i >= len(data) {
-			return errInvalidJSONType
-		}
-		if key == "fileSizeInByte" {
-			if len(data)-i >= 4 && isJSONNull(data[i:i+4]) {
+		var n int
+		if isSize {
+			if len(data)-value >= 4 && isJSONNull(data[value:value+4]) {
 				e.sizePresent = false
 				e.size = 0
-				i += 4
+				n = 4
 			} else {
-				n, err := skipJSONValue(data[i:])
+				n, err = skipJSONValue(data[value:])
 				if err != nil {
 					return errInvalidJSONType
 				}
-				size, err := parseJSONInt64(data[i : i+n])
+				size, err := parseJSONInt64(data[value : value+n])
 				if err != nil {
 					return errInvalidJSONType
 				}
 				e.size = size
 				e.sizePresent = true
-				i += n
 			}
 		} else {
-			n, err := skipJSONValue(data[i:])
+			n, err = skipJSONValue(data[value:])
 			if err != nil {
 				return errInvalidJSONType
 			}
-			i += n
 		}
-		i = skipJSONSpace(data, i)
-		if i >= len(data) {
+		if err := object.endValue(value, n); err != nil {
 			return errInvalidJSONType
 		}
-		if data[i] == ',' {
-			i++
-			i = skipJSONSpace(data, i)
-			if i >= len(data) || data[i] == '}' || data[i] == ']' {
-				return errInvalidJSONType
-			}
-			continue
-		}
-		if data[i] == '}' {
-			i++
-			break
-		}
-		return errInvalidJSONType
 	}
-	if skipJSONSpace(data, i) != len(data) {
+	if skipJSONSpace(data, object.i) != len(data) {
 		return errInvalidJSONType
 	}
 	return nil
-}
-
-func parseJSONInt64(data []byte) (int64, error) {
-	if len(data) == 0 {
-		return 0, errInvalidJSONType
-	}
-	negative := data[0] == '-'
-	i := 0
-	if negative {
-		i = 1
-	}
-	if i == len(data) {
-		return 0, errInvalidJSONType
-	}
-	limit := uint64(1<<63 - 1)
-	if negative {
-		limit++
-	}
-	var n uint64
-	for ; i < len(data); i++ {
-		c := data[i]
-		if c < '0' || c > '9' {
-			return 0, errInvalidJSONType
-		}
-		digit := uint64(c - '0')
-		if n > (limit-digit)/10 {
-			return 0, errInvalidJSONType
-		}
-		n = n*10 + digit
-	}
-	if !negative {
-		return int64(n), nil
-	}
-	if n == uint64(1<<63) {
-		return -1 << 63, nil
-	}
-	return -int64(n), nil
 }
 
 type requiredInt struct {
@@ -247,7 +165,7 @@ type requiredInt struct {
 
 type requiredAssetSlice struct {
 	present bool
-	values  []assetResponse
+	values  []bridge.Asset
 }
 
 type optionalTagSlice struct {
@@ -279,76 +197,54 @@ func (s *optionalTagSlice) unmarshalJSON(data []byte, cache *jsonStringCache) er
 		return nil
 	}
 	values := make([]bridge.Tag, 0)
-	i := 1
+	array, err := startJSONArray(data, 0)
+	if err != nil {
+		return errInvalidJSONType
+	}
 	for {
-		i = skipJSONSpace(data, i)
-		if i >= len(data) {
+		item, done, err := array.next()
+		if err != nil {
 			return errInvalidJSONType
 		}
-		if data[i] == ']' {
-			i++
+		if done {
 			break
 		}
-		if data[i] != '{' {
+		if data[item] != '{' {
 			s.invalid = true
 			s.values = nil
 			return nil
 		}
-		i++
+		object, err := startJSONObject(data, item)
+		if err != nil {
+			return errInvalidJSONType
+		}
 		var tag bridge.Tag
 		for {
-			i = skipJSONSpace(data, i)
-			if i >= len(data) {
-				return errInvalidJSONType
-			}
-			if data[i] == '}' {
-				i++
-				break
-			}
-			n, err := scanJSONString(data[i:])
+			rawKey, value, done, err := object.next()
 			if err != nil {
 				return errInvalidJSONType
 			}
-			rawKey := data[i : i+n]
-			i += n
-			key := ""
-			switch {
-			case rawTokenIs(rawKey, `"id"`):
-				key = "id"
-			case rawTokenIs(rawKey, `"name"`):
-				key = "name"
-			case rawTokenIs(rawKey, `"value"`):
-				key = "value"
-			case hasByte(rawKey, '\\'):
-				decoded, err := unquoteJSONString(rawKey)
-				if err != nil {
-					return errInvalidJSONType
-				}
-				key = foldedTagKey(decoded)
-			default:
-				key = foldedTagKey(string(rawKey[1 : len(rawKey)-1]))
+			if done {
+				break
 			}
-			i = skipJSONSpace(data, i)
-			if i >= len(data) || data[i] != ':' {
+			key, err := tagKey(rawKey)
+			if err != nil {
 				return errInvalidJSONType
 			}
-			i = skipJSONSpace(data, i+1)
-			if i >= len(data) {
-				return errInvalidJSONType
-			}
-			if key == "id" || key == "name" || key == "value" {
-				if len(data)-i >= 4 && isJSONNull(data[i:i+4]) {
-					i += 4
-				} else if data[i] != '"' {
+			var n int
+			if key != "" {
+				if len(data)-value >= 4 && isJSONNull(data[value:value+4]) {
+					n = 4
+				} else if data[value] != '"' {
 					s.invalid = true
 					s.values = nil
 					return nil
 				} else {
-					decoded, n, err := decodeJSONString(data[i:], cache)
+					decoded, length, err := decodeJSONString(data[value:], cache)
 					if err != nil {
 						return errInvalidJSONType
 					}
-					i += n
+					n = length
 					switch key {
 					case "id":
 						tag.ID = decoded
@@ -359,56 +255,51 @@ func (s *optionalTagSlice) unmarshalJSON(data []byte, cache *jsonStringCache) er
 					}
 				}
 			} else {
-				n, err := skipJSONValue(data[i:])
+				n, err = skipJSONValue(data[value:])
 				if err != nil {
 					return errInvalidJSONType
 				}
-				i += n
 			}
-			i = skipJSONSpace(data, i)
-			if i >= len(data) {
+			if err := object.endValue(value, n); err != nil {
 				return errInvalidJSONType
 			}
-			if data[i] == ',' {
-				i++
-				i = skipJSONSpace(data, i)
-				if i >= len(data) || data[i] == '}' || data[i] == ']' {
-					return errInvalidJSONType
-				}
-				continue
-			}
-			if data[i] == '}' {
-				i++
-				break
-			}
-			return errInvalidJSONType
 		}
 		values = append(values, tag)
-		i = skipJSONSpace(data, i)
-		if i >= len(data) {
+		if err := array.endValue(item, object.i-item); err != nil {
 			return errInvalidJSONType
 		}
-		if data[i] == ',' {
-			i++
-			i = skipJSONSpace(data, i)
-			if i >= len(data) || data[i] == '}' || data[i] == ']' {
-				return errInvalidJSONType
-			}
-			continue
-		}
-		if data[i] == ']' {
-			i++
-			break
-		}
-		return errInvalidJSONType
 	}
-	if skipJSONSpace(data, i) != len(data) {
+	if skipJSONSpace(data, array.i) != len(data) {
 		return errInvalidJSONType
 	}
 	s.null = false
 	s.invalid = false
 	s.values = values
 	return nil
+}
+
+func tagKey(rawKey []byte) (string, error) {
+	if hasByte(rawKey, '\\') {
+		decoded, err := unquoteJSONString(rawKey)
+		if err != nil {
+			return "", err
+		}
+		return foldedTagKey(decoded), nil
+	}
+	return foldedTagKeyBytes(rawKey[1 : len(rawKey)-1]), nil
+}
+
+func foldedTagKeyBytes(name []byte) string {
+	switch {
+	case equalFoldASCII(name, "id"):
+		return "id"
+	case equalFoldASCII(name, "name"):
+		return "name"
+	case equalFoldASCII(name, "value"):
+		return "value"
+	default:
+		return ""
+	}
 }
 
 func foldedTagKey(name string) string {
@@ -422,256 +313,6 @@ func foldedTagKey(name string) string {
 	default:
 		return ""
 	}
-}
-
-type jsonStringCache [256]string
-
-var jsonStringCachePool = sync.Pool{New: func() any { return new(jsonStringCache) }}
-
-func decodeJSONString(data []byte, cache *jsonStringCache) (string, int, error) {
-	n, err := scanJSONString(data)
-	if err != nil {
-		return "", 0, err
-	}
-	raw := data[:n]
-	if !hasByte(raw, '\\') && utf8.Valid(raw[1:n-1]) {
-		return internJSONString(cache, raw[1:n-1]), n, nil
-	}
-	value, err := unquoteJSONString(raw)
-	if err != nil {
-		return "", 0, err
-	}
-	return value, n, nil
-}
-
-func unquoteJSONString(raw []byte) (string, error) {
-	var value string
-	if err := jsonv2.Unmarshal(raw, &value, jsontext.AllowInvalidUTF8(true)); err != nil {
-		return "", err
-	}
-	return value, nil
-}
-
-func internJSONString(cache *jsonStringCache, data []byte) string {
-	if len(data) < 2 || len(data) > 256 {
-		return string(data)
-	}
-	h := len(data)*33 + int(data[0]) + int(data[len(data)-1])
-	i := h & 255
-	if s := cache[i]; s == string(data) {
-		return s
-	}
-	s := string(data)
-	cache[i] = s
-	return s
-}
-
-func scanJSONString(data []byte) (int, error) {
-	if len(data) < 2 || data[0] != '"' {
-		return 0, errInvalidJSONType
-	}
-	for i := 1; i < len(data); i++ {
-		switch c := data[i]; {
-		case c == '"':
-			return i + 1, nil
-		case c == '\\':
-			i++
-			if i >= len(data) {
-				return 0, errInvalidJSONType
-			}
-			switch data[i] {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-			case 'u':
-				if i+4 >= len(data) {
-					return 0, errInvalidJSONType
-				}
-				for j := i + 1; j <= i+4; j++ {
-					if !isHexDigit(data[j]) {
-						return 0, errInvalidJSONType
-					}
-				}
-				i += 4
-			default:
-				return 0, errInvalidJSONType
-			}
-		case c < 0x20:
-			return 0, errInvalidJSONType
-		}
-	}
-	return 0, errInvalidJSONType
-}
-
-func scanJSONNumber(data []byte) (int, error) {
-	i := 0
-	if i < len(data) && data[i] == '-' {
-		i++
-	}
-	if i >= len(data) {
-		return 0, errInvalidJSONType
-	}
-	if data[i] == '0' {
-		i++
-	} else if data[i] >= '1' && data[i] <= '9' {
-		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
-			i++
-		}
-	} else {
-		return 0, errInvalidJSONType
-	}
-	if i < len(data) && data[i] == '.' {
-		i++
-		if i >= len(data) || data[i] < '0' || data[i] > '9' {
-			return 0, errInvalidJSONType
-		}
-		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
-			i++
-		}
-	}
-	if i < len(data) && (data[i] == 'e' || data[i] == 'E') {
-		i++
-		if i < len(data) && (data[i] == '+' || data[i] == '-') {
-			i++
-		}
-		if i >= len(data) || data[i] < '0' || data[i] > '9' {
-			return 0, errInvalidJSONType
-		}
-		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
-			i++
-		}
-	}
-	return i, nil
-}
-
-func consumeJSONLiteral(data []byte, literal string) (int, error) {
-	if len(data) < len(literal) || string(data[:len(literal)]) != literal {
-		return 0, errInvalidJSONType
-	}
-	return len(literal), nil
-}
-
-func skipJSONValue(data []byte) (int, error) {
-	return skipJSONValueDepth(data, 0)
-}
-
-func skipJSONValueDepth(data []byte, depth int) (int, error) {
-	if len(data) == 0 {
-		return 0, errInvalidJSONType
-	}
-	switch data[0] {
-	case '"':
-		return scanJSONString(data)
-	case 'n':
-		return consumeJSONLiteral(data, "null")
-	case 't':
-		return consumeJSONLiteral(data, "true")
-	case 'f':
-		return consumeJSONLiteral(data, "false")
-	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		return scanJSONNumber(data)
-	case '[':
-		if depth >= 10000 {
-			return 0, errInvalidJSONType
-		}
-		i := skipJSONSpace(data, 1)
-		if i < len(data) && data[i] == ']' {
-			return i + 1, nil
-		}
-		for {
-			if i >= len(data) {
-				return 0, errInvalidJSONType
-			}
-			n, err := skipJSONValueDepth(data[i:], depth+1)
-			if err != nil {
-				return 0, err
-			}
-			i = skipJSONSpace(data, i+n)
-			if i >= len(data) {
-				return 0, errInvalidJSONType
-			}
-			if data[i] == ']' {
-				return i + 1, nil
-			}
-			if data[i] != ',' {
-				return 0, errInvalidJSONType
-			}
-			i = skipJSONSpace(data, i+1)
-		}
-	case '{':
-		if depth >= 10000 {
-			return 0, errInvalidJSONType
-		}
-		i := skipJSONSpace(data, 1)
-		if i < len(data) && data[i] == '}' {
-			return i + 1, nil
-		}
-		for {
-			if i >= len(data) || data[i] != '"' {
-				return 0, errInvalidJSONType
-			}
-			n, err := scanJSONString(data[i:])
-			if err != nil {
-				return 0, err
-			}
-			i = skipJSONSpace(data, i+n)
-			if i >= len(data) || data[i] != ':' {
-				return 0, errInvalidJSONType
-			}
-			i = skipJSONSpace(data, i+1)
-			if i >= len(data) {
-				return 0, errInvalidJSONType
-			}
-			n, err = skipJSONValueDepth(data[i:], depth+1)
-			if err != nil {
-				return 0, err
-			}
-			i = skipJSONSpace(data, i+n)
-			if i >= len(data) {
-				return 0, errInvalidJSONType
-			}
-			if data[i] == '}' {
-				return i + 1, nil
-			}
-			if data[i] != ',' {
-				return 0, errInvalidJSONType
-			}
-			i = skipJSONSpace(data, i+1)
-		}
-	default:
-		return 0, errInvalidJSONType
-	}
-}
-
-func trimJSONSpace(data []byte) []byte {
-	for len(data) != 0 && isJSONSpace(data[0]) {
-		data = data[1:]
-	}
-	for len(data) != 0 && isJSONSpace(data[len(data)-1]) {
-		data = data[:len(data)-1]
-	}
-	return data
-}
-
-func skipJSONSpace(data []byte, i int) int {
-	for i < len(data) && isJSONSpace(data[i]) {
-		i++
-	}
-	return i
-}
-
-func isJSONSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
-}
-
-func rawTokenIs(data []byte, s string) bool {
-	return string(data) == s
-}
-
-func hasByte(data []byte, c byte) bool {
-	return bytes.IndexByte(data, c) >= 0
-}
-
-func isJSONNull(data []byte) bool {
-	return string(data) == "null"
 }
 
 type assetResponse struct {
@@ -715,154 +356,6 @@ func isBase64SHA1(s string) bool {
 		significant++
 	}
 	return significant == 28
-}
-
-func parseJSONStringValue(data []byte, cache *jsonStringCache) (string, int, bool, error) {
-	if len(data) >= 4 && isJSONNull(data[:4]) {
-		return "", 4, true, nil
-	}
-	value, n, err := decodeJSONString(data, cache)
-	if err != nil {
-		return "", 0, false, errInvalidJSONType
-	}
-	return value, n, false, nil
-}
-
-func parseDec2(data []byte) int {
-	if len(data) < 2 || data[0] < '0' || data[0] > '9' || data[1] < '0' || data[1] > '9' {
-		return -1
-	}
-	return int(data[0]-'0')*10 + int(data[1]-'0')
-}
-
-func strictRFC3339(data []byte) bool {
-	if len(data) <= len("2006-01-02T")+1 || data[len("2006-01-02T")+1] == ':' {
-		return false
-	}
-	if len(data) > len("2006-01-02T15:04:05") && data[len("2006-01-02T15:04:05")] == ',' {
-		return false
-	}
-	if data[len(data)-1] != 'Z' {
-		if len(data) < len("+07:00") || parseDec2(data[len(data)-5:len(data)-3]) >= 24 ||
-			parseDec2(data[len(data)-2:]) >= 60 {
-			return false
-		}
-	}
-	return true
-}
-
-func parseFixedDigits(data []byte, start, length int) (int, bool) {
-	value := 0
-	for i := start; i < start+length; i++ {
-		if i >= len(data) || data[i] < '0' || data[i] > '9' {
-			return 0, false
-		}
-		value = value*10 + int(data[i]-'0')
-	}
-	return value, true
-}
-
-func daysInMonth(year, month int) int {
-	switch month {
-	case 1, 3, 5, 7, 8, 10, 12:
-		return 31
-	case 4, 6, 9, 11:
-		return 30
-	case 2:
-		if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
-			return 29
-		}
-		return 28
-	default:
-		return 0
-	}
-}
-
-func parseFastRFC3339UTC(data []byte) (time.Time, bool) {
-	if len(data) < len("2006-01-02T15:04:05Z") ||
-		data[4] != '-' || data[7] != '-' || data[10] != 'T' || data[13] != ':' || data[16] != ':' {
-		return time.Time{}, false
-	}
-	year, ok := parseFixedDigits(data, 0, 4)
-	if !ok {
-		return time.Time{}, false
-	}
-	month, ok := parseFixedDigits(data, 5, 2)
-	if !ok {
-		return time.Time{}, false
-	}
-	day, ok := parseFixedDigits(data, 8, 2)
-	if !ok {
-		return time.Time{}, false
-	}
-	hour, ok := parseFixedDigits(data, 11, 2)
-	if !ok {
-		return time.Time{}, false
-	}
-	minute, ok := parseFixedDigits(data, 14, 2)
-	if !ok {
-		return time.Time{}, false
-	}
-	second, ok := parseFixedDigits(data, 17, 2)
-	if !ok {
-		return time.Time{}, false
-	}
-	if month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) || hour > 23 || minute > 59 || second > 59 {
-		return time.Time{}, false
-	}
-	i := len("2006-01-02T15:04:05")
-	nanosecond := 0
-	if i < len(data) && data[i] == '.' {
-		i++
-		digits := 0
-		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
-			if digits < 9 {
-				nanosecond = nanosecond*10 + int(data[i]-'0')
-			}
-			digits++
-			i++
-		}
-		if digits == 0 {
-			return time.Time{}, false
-		}
-		for digits < 9 {
-			nanosecond *= 10
-			digits++
-		}
-	}
-	if i != len(data)-1 || data[i] != 'Z' {
-		return time.Time{}, false
-	}
-	return time.Date(year, time.Month(month), day, hour, minute, second, nanosecond, time.UTC), true
-}
-
-func parseJSONTimeValue(data []byte) (time.Time, int, bool, error) {
-	if len(data) >= 4 && isJSONNull(data[:4]) {
-		return time.Time{}, 4, true, nil
-	}
-	n, err := scanJSONString(data)
-	if err != nil {
-		return time.Time{}, 0, false, errInvalidJSONType
-	}
-	raw := data[:n]
-	var text []byte
-	if hasByte(raw, '\\') {
-		decoded, err := unquoteJSONString(raw)
-		if err != nil {
-			return time.Time{}, 0, false, errInvalidJSONType
-		}
-		text = []byte(decoded)
-	} else {
-		text = raw[1 : n-1]
-	}
-	if value, ok := parseFastRFC3339UTC(text); ok {
-		return value, n, false, nil
-	}
-	var value time.Time
-	if err := value.UnmarshalText(text); err != nil || !strictRFC3339(text) {
-		return time.Time{}, 0, false, errInvalidJSONType
-	}
-	return value, n, false, nil
 }
 
 const (
@@ -947,7 +440,7 @@ func assetResponseKey(rawKey []byte) int {
 				return assetKeyMIME
 			}
 		}
-		return foldedAssetResponseKey(string(rawKey[1 : len(rawKey)-1]))
+		return foldedAssetResponseKeyBytes(rawKey[1 : len(rawKey)-1])
 	}
 	decoded, err := unquoteJSONString(rawKey)
 	if err != nil {
@@ -993,67 +486,71 @@ func assetResponseKey(rawKey []byte) int {
 	}
 }
 
-func foldedAssetResponseKey(name string) int {
+func foldedAssetResponseKeyBytes(name []byte) int {
 	switch len(name) {
 	case 2:
-		if strings.EqualFold(name, "id") {
+		if equalFoldASCII(name, "id") {
 			return assetKeyID
 		}
 	case 4:
 		switch {
-		case strings.EqualFold(name, "type"):
+		case equalFoldASCII(name, "type"):
 			return assetKeyType
-		case strings.EqualFold(name, "tags"):
+		case equalFoldASCII(name, "tags"):
 			return assetKeyTags
 		}
 	case 8:
 		switch {
-		case strings.EqualFold(name, "checksum"):
+		case equalFoldASCII(name, "checksum"):
 			return assetKeyChecksum
-		case strings.EqualFold(name, "exifInfo"):
+		case equalFoldASCII(name, "exifInfo"):
 			return assetKeyExif
 		}
 	case 9:
 		switch {
-		case strings.EqualFold(name, "libraryId"):
+		case equalFoldASCII(name, "libraryId"):
 			return assetKeyLibraryID
-		case strings.EqualFold(name, "isOffline"):
+		case equalFoldASCII(name, "isOffline"):
 			return assetKeyOffline
-		case strings.EqualFold(name, "isTrashed"):
+		case equalFoldASCII(name, "isTrashed"):
 			return assetKeyTrashed
 		}
 	case 10:
 		switch {
-		case strings.EqualFold(name, "visibility"):
+		case equalFoldASCII(name, "visibility"):
 			return assetKeyVisibility
-		case strings.EqualFold(name, "isFavorite"):
+		case equalFoldASCII(name, "isFavorite"):
 			return assetKeyFavorite
-		case strings.EqualFold(name, "isArchived"):
+		case equalFoldASCII(name, "isArchived"):
 			return assetKeyArchived
 		}
 	case 12:
-		if strings.EqualFold(name, "originalPath") {
+		if equalFoldASCII(name, "originalPath") {
 			return assetKeyOriginalPath
 		}
 	case 13:
-		if strings.EqualFold(name, "fileCreatedAt") {
+		if equalFoldASCII(name, "fileCreatedAt") {
 			return assetKeyCreated
 		}
 	case 14:
-		if strings.EqualFold(name, "fileModifiedAt") {
+		if equalFoldASCII(name, "fileModifiedAt") {
 			return assetKeyModified
 		}
 	case 16:
 		switch {
-		case strings.EqualFold(name, "livePhotoVideoId"):
+		case equalFoldASCII(name, "livePhotoVideoId"):
 			return assetKeyLivePhoto
-		case strings.EqualFold(name, "originalFileName"):
+		case equalFoldASCII(name, "originalFileName"):
 			return assetKeyName
-		case strings.EqualFold(name, "originalMimeType"):
+		case equalFoldASCII(name, "originalMimeType"):
 			return assetKeyMIME
 		}
 	}
 	return assetKeyUnknown
+}
+
+func foldedAssetResponseKey(name string) int {
+	return foldedAssetResponseKeyBytes([]byte(name))
 }
 
 func jsonObjectKey(rawKey []byte, target string) bool {
@@ -1061,8 +558,7 @@ func jsonObjectKey(rawKey []byte, target string) bool {
 		return false
 	}
 	if !hasByte(rawKey, '\\') {
-		name := rawKey[1 : len(rawKey)-1]
-		return string(name) == target || strings.EqualFold(string(name), target)
+		return equalFoldASCII(rawKey[1:len(rawKey)-1], target)
 	}
 	decoded, err := unquoteJSONString(rawKey)
 	return err == nil && strings.EqualFold(decoded, target)
@@ -1135,46 +631,55 @@ func parseRequiredAssetSlicePrefix(data []byte, s *requiredAssetSlice, cache *js
 	if countHint > 250 {
 		countHint = 250
 	}
-	values := make([]assetResponse, 0, countHint)
-	i := skipJSONSpace(data, 1)
+	values := make([]bridge.Asset, 0, countHint)
+	array, err := startJSONArray(data, 0)
+	if err != nil {
+		return 0, errInvalidJSONType
+	}
+	var seen map[string]bool
+	firstID := ""
 	for {
-		if i >= len(data) {
+		itemStart, done, err := array.next()
+		if err != nil {
 			return 0, errInvalidJSONType
 		}
-		if data[i] == ']' {
-			s.present = true
-			s.values = values
-			return i + 1, nil
+		if done {
+			break
 		}
 		var item assetResponse
 		var n int
-		var err error
-		if len(data)-i >= 4 && string(data[i:i+4]) == "null" {
+		if len(data)-itemStart >= 4 && string(data[itemStart:itemStart+4]) == "null" {
 			n = 4
 		} else {
-			n, err = item.unmarshalJSONPrefix(data[i:], cache)
+			n, err = item.unmarshalJSONPrefix(data[itemStart:], cache)
 			if err != nil {
-				return 0, err
+				return 0, errInvalidJSONType
 			}
 		}
-		values = append(values, item)
-		i = skipJSONSpace(data, i+n)
-		if i >= len(data) {
-			return 0, errInvalidJSONType
+		asset, assetErr := item.asset()
+		if assetErr != nil {
+			return 0, assetErr
 		}
-		if data[i] == ']' {
-			s.present = true
-			s.values = values
-			return i + 1, nil
+		if len(values) == 0 {
+			firstID = asset.ID
+		} else {
+			if seen == nil {
+				seen = make(map[string]bool, countHint)
+				seen[firstID] = true
+			}
+			if seen[asset.ID] {
+				return 0, &bridge.Error{Code: bridge.Protocol}
+			}
+			seen[asset.ID] = true
 		}
-		if data[i] != ',' {
-			return 0, errInvalidJSONType
-		}
-		i = skipJSONSpace(data, i+1)
-		if i >= len(data) || data[i] == ']' {
+		values = append(values, asset)
+		if err := array.endValue(itemStart, n); err != nil {
 			return 0, errInvalidJSONType
 		}
 	}
+	s.present = true
+	s.values = values
+	return array.i, nil
 }
 
 func parseMetadataAssetsPrefix(data []byte, a *metadataAssetsResponse, cache *jsonStringCache) (int, error) {
@@ -1183,64 +688,39 @@ func parseMetadataAssetsPrefix(data []byte, a *metadataAssetsResponse, cache *js
 		*a = metadataAssetsResponse{}
 		return i + 4, nil
 	}
-	if i >= len(data) || data[i] != '{' {
+	object, err := startJSONObject(data, i)
+	if err != nil {
 		return 0, errInvalidJSONType
 	}
-	i++
 	for {
-		i = skipJSONSpace(data, i)
-		if i >= len(data) {
-			return 0, errInvalidJSONType
-		}
-		if data[i] == '}' {
-			return i + 1, nil
-		}
-		n, err := scanJSONString(data[i:])
+		rawKey, value, done, err := object.next()
 		if err != nil {
 			return 0, errInvalidJSONType
 		}
-		rawKey := data[i : i+n]
-		i = skipJSONSpace(data, i+n)
-		if i >= len(data) || data[i] != ':' {
-			return 0, errInvalidJSONType
+		if done {
+			return object.i, nil
 		}
-		i = skipJSONSpace(data, i+1)
-		if i >= len(data) {
-			return 0, errInvalidJSONType
-		}
+		var n int
 		switch {
 		case jsonObjectKey(rawKey, "count"):
-			n, err = parseRequiredIntPrefix(data[i:], &a.Count)
+			n, err = parseRequiredIntPrefix(data[value:], &a.Count)
 		case jsonObjectKey(rawKey, "items"):
 			countHint := a.Count.value
 			if !a.Count.present {
 				countHint = 0
 			}
-			n, err = parseRequiredAssetSlicePrefix(data[i:], &a.Items, cache, countHint)
+			n, err = parseRequiredAssetSlicePrefix(data[value:], &a.Items, cache, countHint)
 		case jsonObjectKey(rawKey, "nextPage"):
-			n, err = parseRequiredNullableStringPrefix(data[i:], &a.NextPage, cache)
+			n, err = parseRequiredNullableStringPrefix(data[value:], &a.NextPage, cache)
 		default:
-			n, err = skipJSONValue(data[i:])
+			n, err = skipJSONValue(data[value:])
 		}
 		if err != nil {
+			return 0, err
+		}
+		if err := object.endValue(value, n); err != nil {
 			return 0, errInvalidJSONType
 		}
-		i = skipJSONSpace(data, i+n)
-		if i >= len(data) {
-			return 0, errInvalidJSONType
-		}
-		if data[i] == ',' {
-			i++
-			i = skipJSONSpace(data, i)
-			if i >= len(data) || data[i] == '}' || data[i] == ']' {
-				return 0, errInvalidJSONType
-			}
-			continue
-		}
-		if data[i] == '}' {
-			return i + 1, nil
-		}
-		return 0, errInvalidJSONType
 	}
 }
 
@@ -1248,60 +728,32 @@ func decodeMetadataSearchResponse(data []byte, response *metadataSearchResponse)
 	data = trimJSONSpace(data)
 	cache := jsonStringCachePool.Get().(*jsonStringCache)
 	defer jsonStringCachePool.Put(cache)
-	i := skipJSONSpace(data, 0)
-	if i >= len(data) || data[i] != '{' {
+	object, err := startJSONObject(data, 0)
+	if err != nil {
 		return errInvalidJSONType
 	}
-	i++
 	for {
-		i = skipJSONSpace(data, i)
-		if i >= len(data) {
-			return errInvalidJSONType
-		}
-		if data[i] == '}' {
-			i++
-			break
-		}
-		n, err := scanJSONString(data[i:])
+		rawKey, value, done, err := object.next()
 		if err != nil {
 			return errInvalidJSONType
 		}
-		rawKey := data[i : i+n]
-		i = skipJSONSpace(data, i+n)
-		if i >= len(data) || data[i] != ':' {
-			return errInvalidJSONType
+		if done {
+			break
 		}
-		i = skipJSONSpace(data, i+1)
-		if i >= len(data) {
-			return errInvalidJSONType
-		}
+		var n int
 		if jsonObjectKey(rawKey, "assets") {
-			n, err = parseMetadataAssetsPrefix(data[i:], &response.Assets, cache)
+			n, err = parseMetadataAssetsPrefix(data[value:], &response.Assets, cache)
 		} else {
-			n, err = skipJSONValue(data[i:])
+			n, err = skipJSONValue(data[value:])
 		}
 		if err != nil {
+			return err
+		}
+		if err := object.endValue(value, n); err != nil {
 			return errInvalidJSONType
 		}
-		i = skipJSONSpace(data, i+n)
-		if i >= len(data) {
-			return errInvalidJSONType
-		}
-		if data[i] == ',' {
-			i++
-			i = skipJSONSpace(data, i)
-			if i >= len(data) || data[i] == '}' || data[i] == ']' {
-				return errInvalidJSONType
-			}
-			continue
-		}
-		if data[i] == '}' {
-			i++
-			break
-		}
-		return errInvalidJSONType
 	}
-	if skipJSONSpace(data, i) != len(data) {
+	if skipJSONSpace(data, object.i) != len(data) {
 		return errInvalidJSONType
 	}
 	return nil
@@ -1322,82 +774,61 @@ func (a *assetResponse) UnmarshalJSON(data []byte) error {
 }
 
 func (a *assetResponse) unmarshalJSONPrefix(data []byte, cache *jsonStringCache) (int, error) {
-	i := skipJSONSpace(data, 0)
-	if i >= len(data) || data[i] != '{' {
+	object, err := startJSONObject(data, 0)
+	if err != nil {
 		return 0, errInvalidJSONType
 	}
-	i++
 	for {
-		i = skipJSONSpace(data, i)
-		if i >= len(data) {
-			return 0, errInvalidJSONType
-		}
-		if data[i] == '}' {
-			return i + 1, nil
-		}
-		n, err := scanJSONString(data[i:])
+		rawKey, offset, done, err := object.next()
 		if err != nil {
 			return 0, errInvalidJSONType
 		}
-		rawKey := data[i : i+n]
+		if done {
+			return object.i, nil
+		}
 		key := assetResponseKey(rawKey)
-		i += n
-		i = skipJSONSpace(data, i)
-		if i >= len(data) || data[i] != ':' {
-			return 0, errInvalidJSONType
-		}
-		i = skipJSONSpace(data, i+1)
-		if i >= len(data) {
-			return 0, errInvalidJSONType
-		}
-		var value string
+		var text string
 		var parsed time.Time
 		var null bool
+		var n int
 		switch key {
 		case assetKeyID, assetKeyType, assetKeyName, assetKeyMIME, assetKeyChecksum,
 			assetKeyVisibility, assetKeyOriginalPath, assetKeyLivePhoto:
-			value, n, null, err = parseJSONStringValue(data[i:], cache)
-			if err == nil {
-				i += n
-				if !null {
-					switch key {
-					case assetKeyID:
-						a.ID = value
-					case assetKeyType:
-						a.Kind = value
-					case assetKeyName:
-						a.Name = value
-					case assetKeyMIME:
-						a.MIME = value
-					case assetKeyChecksum:
-						a.Checksum = value
-					case assetKeyVisibility:
-						a.Visibility = value
-					case assetKeyOriginalPath:
-						a.OriginalPath = value
-					default:
-						a.LivePhotoVideoID = value
-					}
+			text, n, null, err = parseJSONStringValue(data[offset:], cache)
+			if err == nil && !null {
+				switch key {
+				case assetKeyID:
+					a.ID = text
+				case assetKeyType:
+					a.Kind = text
+				case assetKeyName:
+					a.Name = text
+				case assetKeyMIME:
+					a.MIME = text
+				case assetKeyChecksum:
+					a.Checksum = text
+				case assetKeyVisibility:
+					a.Visibility = text
+				case assetKeyOriginalPath:
+					a.OriginalPath = text
+				default:
+					a.LivePhotoVideoID = text
 				}
 			}
 		case assetKeyCreated, assetKeyModified:
-			parsed, n, null, err = parseJSONTimeValue(data[i:])
-			if err == nil {
-				i += n
-				if !null {
-					if key == assetKeyCreated {
-						a.TakenAt = parsed
-					} else {
-						a.FileModifiedAt = parsed
-					}
+			parsed, n, null, err = parseJSONTimeValue(data[offset:])
+			if err == nil && !null {
+				if key == assetKeyCreated {
+					a.TakenAt = parsed
+				} else {
+					a.FileModifiedAt = parsed
 				}
 			}
 		case assetKeyLibraryID, assetKeyFavorite, assetKeyArchived, assetKeyTags,
 			assetKeyOffline, assetKeyTrashed, assetKeyExif:
-			n, err = skipJSONValue(data[i:])
+			n, err = skipJSONValue(data[offset:])
 			if err == nil {
-				rawValue := data[i : i+n]
-				i += n
+				rawValue := data[offset : offset+n]
 				switch key {
 				case assetKeyLibraryID:
 					err = a.LibraryID.unmarshalJSON(rawValue, cache)
@@ -1416,34 +847,18 @@ func (a *assetResponse) unmarshalJSONPrefix(data []byte, cache *jsonStringCache)
 				}
 			}
 		default:
-			n, err = skipJSONValue(data[i:])
-			if err == nil {
-				i += n
-			}
+			n, err = skipJSONValue(data[offset:])
 		}
 		if err != nil {
 			return 0, errInvalidJSONType
 		}
-		i = skipJSONSpace(data, i)
-		if i >= len(data) {
+		if err := object.endValue(offset, n); err != nil {
 			return 0, errInvalidJSONType
 		}
-		if data[i] == ',' {
-			i++
-			i = skipJSONSpace(data, i)
-			if i >= len(data) || data[i] == '}' || data[i] == ']' {
-				return 0, errInvalidJSONType
-			}
-			continue
-		}
-		if data[i] == '}' {
-			return i + 1, nil
-		}
-		return 0, errInvalidJSONType
 	}
 }
 
-func (a assetResponse) asset() (bridge.Asset, error) {
+func (a *assetResponse) asset() (bridge.Asset, error) {
 	if !isUUIDv4(a.ID) || a.Name == "" || !a.Offline.present || a.Offline.null || !a.Trashed.present || a.Trashed.null {
 		return bridge.Asset{}, &bridge.Error{Code: bridge.Protocol}
 	}

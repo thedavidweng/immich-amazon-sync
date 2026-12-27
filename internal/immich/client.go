@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
@@ -23,13 +24,12 @@ import (
 
 type Client struct {
 	base            string
-	baseURL         url.URL
-	metadataURL     *url.URL
+	metadata        string
 	headers         http.Header
 	headersWithBody http.Header
 	http            *http.Client
 	mu              sync.Mutex
-	version         string
+	version         atomic.Pointer[string]
 }
 
 func New(baseURL, apiKey string) (*Client, error) {
@@ -50,10 +50,6 @@ func New(baseURL, apiKey string) (*Client, error) {
 	if !strings.HasSuffix(base, "/api") {
 		base += "/api"
 	}
-	normalized, err := url.Parse(base)
-	if err != nil {
-		return nil, &bridge.Error{Code: bridge.Protocol}
-	}
 	var transport http.RoundTripper
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		clone := base.Clone()
@@ -69,13 +65,8 @@ func New(baseURL, apiKey string) (*Client, error) {
 		"Accept":       []string{"application/json"},
 		"Content-Type": []string{"application/json"},
 	}
-	metadataURL := *normalized
-	metadataURL.Path += "/search/metadata"
-	if metadataURL.RawPath != "" {
-		metadataURL.RawPath += "/search/metadata"
-	}
 	return &Client{
-		base: base, baseURL: *normalized, metadataURL: &metadataURL, headers: headers, headersWithBody: headersWithBody,
+		base: base, metadata: base + "/search/metadata", headers: headers, headersWithBody: headersWithBody,
 		http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}},
@@ -112,67 +103,42 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 }
 
 func (c *Client) cachedVersion(ctx context.Context) (string, error) {
+	if cached := c.version.Load(); cached != nil {
+		return *cached, nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.version != "" {
-		return c.version, nil
+	if cached := c.version.Load(); cached != nil {
+		return *cached, nil
 	}
 	version, err := c.Version(ctx)
 	if err != nil {
 		return "", err
 	}
-	c.version = version
+	c.version.Store(&version)
 	return version, nil
 }
 
-type byteBody struct {
-	bytes.Reader
-}
-
-func (byteBody) Close() error { return nil }
-
-func (c *Client) endpointURL(path string) *url.URL {
+func (c *Client) endpoint(path string) string {
 	if path == "/search/metadata" {
-		return c.metadataURL
+		return c.metadata
 	}
-	u := c.baseURL
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		u.Path += path[:i]
-		u.RawQuery = path[i+1:]
-		path = path[:i]
-	} else {
-		u.Path += path
-	}
-	if u.RawPath != "" {
-		u.RawPath += path
-	}
-	return &u
+	return c.base + path
 }
 
-func (c *Client) newRequest(ctx context.Context, method, path string, data []byte) *http.Request {
-	u := c.endpointURL(path)
+func (c *Client) newRequest(ctx context.Context, method, path string, data []byte) (*http.Request, error) {
 	headers := c.headers
-	var body io.ReadCloser
-	var length int64
+	var body io.Reader
 	if data != nil {
-		r := new(byteBody)
-		r.Reset(data)
-		body = r
-		length = int64(len(data))
+		body = bytes.NewReader(data)
 		headers = c.headersWithBody
 	}
-	req := http.Request{
-		Method: method, URL: u, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
-		Header: headers, Body: body, Host: u.Host, ContentLength: length,
+	req, err := http.NewRequestWithContext(ctx, method, c.endpoint(path), body)
+	if err != nil {
+		return nil, err
 	}
-	if data != nil {
-		req.GetBody = func() (io.ReadCloser, error) {
-			r := new(byteBody)
-			r.Reset(data)
-			return r, nil
-		}
-	}
-	return req.WithContext(ctx)
+	req.Header = headers
+	return req, nil
 }
 
 func (c *Client) request(ctx context.Context, method, path string, payload any) (*http.Response, error) {
@@ -182,9 +148,6 @@ func (c *Client) request(ctx context.Context, method, path string, payload any) 
 func encodePayload(payload any) ([]byte, error) {
 	if payload == nil {
 		return nil, nil
-	}
-	if search, ok := payload.(metadataSearchRequest); ok {
-		return search.appendJSON(make([]byte, 0, 96)), nil
 	}
 	encoded, err := jsonv2.Marshal(payload)
 	if err != nil {
@@ -204,7 +167,11 @@ func (c *Client) requestStatus(ctx context.Context, method, path string, payload
 // requestStatusData accepts only the listed success statuses. Every other
 // response becomes a finite error; response bodies never reach callers or logs.
 func (c *Client) requestStatusData(ctx context.Context, method, path string, data []byte, allowed ...int) (*http.Response, error) {
-	resp, err := c.http.Do(c.newRequest(ctx, method, path, data))
+	req, err := c.newRequest(ctx, method, path, data)
+	if err != nil {
+		return nil, &bridge.Error{Code: bridge.Protocol}
+	}
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, readError(ctx)
 	}

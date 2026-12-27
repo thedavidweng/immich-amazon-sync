@@ -88,6 +88,14 @@ type workflowBody struct {
 	Steps       []workflowStep `json:"steps"`
 }
 
+const (
+	workflowPermissionRead uint8 = 1 << iota
+	workflowPermissionCreate
+	workflowPermissionUpdate
+	workflowPermissionDelete
+	workflowPermissionsRequired = workflowPermissionRead | workflowPermissionCreate | workflowPermissionUpdate | workflowPermissionDelete
+)
+
 func bodyOfWorkflow(w workflow.Workflow) workflowBody {
 	steps := make([]workflowStep, 0, len(w.Steps))
 	for _, step := range w.Steps {
@@ -122,19 +130,24 @@ func (w *Workflows) Capability(ctx context.Context) (workflow.Capability, error)
 	if err := w.client.json(ctx, http.MethodGet, "/api-keys/me", nil, &key); err != nil {
 		return workflow.Capability{}, err
 	}
-	all := false
-	granted := map[string]bool{}
+	granted := uint8(0)
 	for _, permission := range key.Permissions {
-		if permission == "all" {
-			all = true
+		switch permission {
+		case "all":
+			granted |= workflowPermissionsRequired
+		case "workflow.read":
+			granted |= workflowPermissionRead
+		case "workflow.create":
+			granted |= workflowPermissionCreate
+		case "workflow.update":
+			granted |= workflowPermissionUpdate
+		case "workflow.delete":
+			granted |= workflowPermissionDelete
 		}
-		granted[permission] = true
 	}
-	for _, required := range []string{"workflow.read", "workflow.create", "workflow.update", "workflow.delete"} {
-		if !all && !granted[required] {
-			capability.Reason = workflow.ReasonPermission
-			return capability, nil
-		}
+	if granted&workflowPermissionsRequired != workflowPermissionsRequired {
+		capability.Reason = workflow.ReasonPermission
+		return capability, nil
 	}
 	var triggers []struct {
 		Trigger string   `json:"trigger"`
