@@ -2,7 +2,6 @@ package immich
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -263,18 +262,20 @@ func (c *Client) assetsPage(ctx context.Context, scope bridge.Scope, cursor, vis
 		if metadataCtx.Err() != nil {
 			return bridge.Page{}, &bridge.Error{Code: bridge.Unavailable}
 		}
-		var remote *bridge.Error
-		if errors.As(err, &remote) {
-			return bridge.Page{}, err
-		}
 		return bridge.Page{}, fmt.Errorf("%w: %w", &bridge.Error{Code: bridge.Protocol}, errDecode)
 	}
 	a := response.Assets
+	if a.Items.err != nil {
+		if ctx.Err() != nil {
+			return bridge.Page{}, ctx.Err()
+		}
+		if metadataCtx.Err() != nil {
+			return bridge.Page{}, &bridge.Error{Code: bridge.Unavailable}
+		}
+		return bridge.Page{}, a.Items.err
+	}
 	if !a.Count.present || !a.Items.present || a.Count.value != len(a.Items.values) || len(a.Items.values) > 250 || !a.NextPage.present || a.NextPage.invalid {
 		return bridge.Page{}, &bridge.Error{Code: bridge.Protocol}
-	}
-	if a.Items.err != nil {
-		return bridge.Page{}, a.Items.err
 	}
 	result := bridge.Page{Assets: a.Items.values}
 	if !a.NextPage.null {
