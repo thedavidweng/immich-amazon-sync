@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -159,7 +160,7 @@ func TestPostUploadVerificationFailureCannotAuthorizeAnotherUpload(t *testing.T)
 }
 
 func TestAlbumMembershipRequiresCompleteStablePages(t *testing.T) {
-	for _, mode := range []string{"complete", "count-drift", "count-decrease", "duplicate", "empty-last", "short-first", "short-last"} {
+	for _, mode := range []string{"complete", "count-drift", "count-decrease", "duplicate", "empty-last", "short-first", "short-last", "oversized-count"} {
 		t.Run(mode, func(t *testing.T) {
 			c := newClient(t, aphotos.RegionUS, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -179,6 +180,9 @@ func TestAlbumMembershipRequiresCompleteStablePages(t *testing.T) {
 				}
 				if mode == "short-last" {
 					count = 202
+				}
+				if mode == "oversized-count" && r.URL.Query().Get("offset") != "200" {
+					count = math.MaxInt
 				}
 				if r.URL.Query().Get("offset") == "200" {
 					start, end = 200, 201

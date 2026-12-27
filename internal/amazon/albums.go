@@ -103,8 +103,9 @@ func (c *Client) AlbumMembers(ctx context.Context, id string) ([]string, error) 
 		}
 		total = page.TotalCount
 		if offset == 0 {
-			members = make([]string, 0, total)
-			seen = make(map[string]bool, total)
+			capacity := min(total, aphotos.MaxNodeOffsetWindow)
+			members = make([]string, 0, capacity)
+			seen = make(map[string]bool, capacity)
 		}
 		for _, node := range page.Items {
 			if node.ID == "" || seen[node.ID] || node.Kind != aphotos.NodeKindFile ||
