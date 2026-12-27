@@ -202,6 +202,23 @@ func TestMetadataEnvelopeCompatibility(t *testing.T) {
 	}
 }
 
+func TestMetadataEnvelopeUnicodeCaseFold(t *testing.T) {
+	response := `{"aſſets":{"count":1,"items":[` + photoJSON + `],"nextPage":null}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/server/version" {
+			_, _ = fmt.Fprint(w, `{"major":3,"minor":3,"patch":4}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, response)
+	}))
+	defer srv.Close()
+	c, _ := immich.New(srv.URL, "secret")
+	page, err := c.Assets(t.Context(), bridge.Scope{Library: true}, "")
+	if err != nil || len(page.Assets) != 1 || page.Assets[0].ID != assetID {
+		t.Fatalf("unicode-folded envelope: %+v %v", page, err)
+	}
+}
+
 const photoJSON = `{"id":"` + assetID + `","type":"IMAGE","originalFileName":"photo.heic",
 	"originalMimeType":"image/heic","checksum":"qZk+NkcGgWq6PiVxeFDCbJzQ2J0=",
 	"libraryId":null,"visibility":"timeline","isOffline":false,"isTrashed":false,

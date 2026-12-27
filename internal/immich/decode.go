@@ -286,20 +286,7 @@ func tagKey(rawKey []byte) (string, error) {
 		}
 		return foldedTagKey(decoded), nil
 	}
-	return foldedTagKeyBytes(rawKey[1 : len(rawKey)-1]), nil
-}
-
-func foldedTagKeyBytes(name []byte) string {
-	switch {
-	case equalFoldASCII(name, "id"):
-		return "id"
-	case equalFoldASCII(name, "name"):
-		return "name"
-	case equalFoldASCII(name, "value"):
-		return "value"
-	default:
-		return ""
-	}
+	return foldedTagKey(string(rawKey[1 : len(rawKey)-1])), nil
 }
 
 func foldedTagKey(name string) string {
@@ -440,7 +427,7 @@ func assetResponseKey(rawKey []byte) int {
 				return assetKeyMIME
 			}
 		}
-		return foldedAssetResponseKeyBytes(rawKey[1 : len(rawKey)-1])
+		return foldedAssetResponseKey(string(rawKey[1 : len(rawKey)-1]))
 	}
 	decoded, err := unquoteJSONString(rawKey)
 	if err != nil {
@@ -486,71 +473,67 @@ func assetResponseKey(rawKey []byte) int {
 	}
 }
 
-func foldedAssetResponseKeyBytes(name []byte) int {
+func foldedAssetResponseKey(name string) int {
 	switch len(name) {
 	case 2:
-		if equalFoldASCII(name, "id") {
+		if strings.EqualFold(name, "id") {
 			return assetKeyID
 		}
 	case 4:
 		switch {
-		case equalFoldASCII(name, "type"):
+		case strings.EqualFold(name, "type"):
 			return assetKeyType
-		case equalFoldASCII(name, "tags"):
+		case strings.EqualFold(name, "tags"):
 			return assetKeyTags
 		}
 	case 8:
 		switch {
-		case equalFoldASCII(name, "checksum"):
+		case strings.EqualFold(name, "checksum"):
 			return assetKeyChecksum
-		case equalFoldASCII(name, "exifInfo"):
+		case strings.EqualFold(name, "exifInfo"):
 			return assetKeyExif
 		}
 	case 9:
 		switch {
-		case equalFoldASCII(name, "libraryId"):
+		case strings.EqualFold(name, "libraryId"):
 			return assetKeyLibraryID
-		case equalFoldASCII(name, "isOffline"):
+		case strings.EqualFold(name, "isOffline"):
 			return assetKeyOffline
-		case equalFoldASCII(name, "isTrashed"):
+		case strings.EqualFold(name, "isTrashed"):
 			return assetKeyTrashed
 		}
 	case 10:
 		switch {
-		case equalFoldASCII(name, "visibility"):
+		case strings.EqualFold(name, "visibility"):
 			return assetKeyVisibility
-		case equalFoldASCII(name, "isFavorite"):
+		case strings.EqualFold(name, "isFavorite"):
 			return assetKeyFavorite
-		case equalFoldASCII(name, "isArchived"):
+		case strings.EqualFold(name, "isArchived"):
 			return assetKeyArchived
 		}
 	case 12:
-		if equalFoldASCII(name, "originalPath") {
+		if strings.EqualFold(name, "originalPath") {
 			return assetKeyOriginalPath
 		}
 	case 13:
-		if equalFoldASCII(name, "fileCreatedAt") {
+		if strings.EqualFold(name, "fileCreatedAt") {
 			return assetKeyCreated
 		}
 	case 14:
-		if equalFoldASCII(name, "fileModifiedAt") {
+		if strings.EqualFold(name, "fileModifiedAt") {
 			return assetKeyModified
 		}
 	case 16:
 		switch {
-		case equalFoldASCII(name, "livePhotoVideoId"):
+		case strings.EqualFold(name, "livePhotoVideoId"):
 			return assetKeyLivePhoto
-		case equalFoldASCII(name, "originalFileName"):
+		case strings.EqualFold(name, "originalFileName"):
 			return assetKeyName
-		case equalFoldASCII(name, "originalMimeType"):
+		case strings.EqualFold(name, "originalMimeType"):
 			return assetKeyMIME
 		}
 	}
 	return assetKeyUnknown
-}
-
-func foldedAssetResponseKey(name string) int {
-	return foldedAssetResponseKeyBytes([]byte(name))
 }
 
 func jsonObjectKey(rawKey []byte, target string) bool {
@@ -558,7 +541,8 @@ func jsonObjectKey(rawKey []byte, target string) bool {
 		return false
 	}
 	if !hasByte(rawKey, '\\') {
-		return equalFoldASCII(rawKey[1:len(rawKey)-1], target)
+		name := rawKey[1 : len(rawKey)-1]
+		return string(name) == target || strings.EqualFold(string(name), target)
 	}
 	decoded, err := unquoteJSONString(rawKey)
 	return err == nil && strings.EqualFold(decoded, target)
