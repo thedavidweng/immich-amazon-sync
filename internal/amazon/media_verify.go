@@ -158,120 +158,224 @@ func parseStrictInt64(data []byte) (int64, bool) {
 }
 
 type explicitSizeDecoder struct {
-	buf bytes.Buffer
-	dec *jsontext.Decoder
+	reader bytes.Reader
+	dec    *jsontext.Decoder
 }
 
 var explicitSizeDecoders = sync.Pool{New: func() any {
 	pooled := new(explicitSizeDecoder)
-	pooled.dec = jsontext.NewDecoder(&pooled.buf, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	pooled.dec = jsontext.NewDecoder(&pooled.reader, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
 	return pooled
 }}
+
+type nodeRawScan struct {
+	valid             bool
+	size              int64
+	sizePresent       bool
+	sizeTypeError     bool
+	settings          bool
+	favoriteField     bool
+	favoriteValue     bool
+	favoriteTypeError bool
+}
 
 func jsonKeyEqual(name, exact string) bool {
 	return name == exact || strings.EqualFold(name, exact)
 }
 
-// scanExplicitSize walks the object once and keeps only the strict size scalar;
-// unrelated values are skipped without decoding them into Go values.
-func scanExplicitSize(dec *jsontext.Decoder) (int64, bool) {
+// skipJSONValue consumes a composite whose begin token was already read.
+func skipJSONValue(dec *jsontext.Decoder, kind jsontext.Kind) bool {
+	if kind != jsontext.KindBeginObject && kind != jsontext.KindBeginArray {
+		return true
+	}
+	depth := dec.StackDepth()
+	for {
+		if _, err := dec.ReadToken(); err != nil {
+			return false
+		}
+		if depth > dec.StackDepth() {
+			return true
+		}
+	}
+}
+
+func scanContentProperties(dec *jsontext.Decoder, scan *nodeRawScan, kind jsontext.Kind) bool {
+	switch kind {
+	case jsontext.KindNull:
+		return true
+	case jsontext.KindBeginObject:
+	default:
+		scan.sizeTypeError = true
+		scan.size = 0
+		scan.sizePresent = false
+		return skipJSONValue(dec, kind)
+	}
+	for {
+		key, err := dec.ReadToken()
+		if err != nil {
+			return false
+		}
+		if key.Kind() == jsontext.KindEndObject {
+			return true
+		}
+		if key.Kind() != jsontext.KindString {
+			return false
+		}
+		if !jsonKeyEqual(key.String(), "size") {
+			if _, err := dec.ReadValue(); err != nil {
+				return false
+			}
+			continue
+		}
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return false
+		}
+		var parsed strictInt64
+		if parsed.UnmarshalJSON(raw) != nil {
+			scan.size = 0
+			scan.sizePresent = false
+			continue
+		}
+		if !scan.sizeTypeError {
+			scan.size = int64(parsed)
+			scan.sizePresent = true
+		}
+	}
+}
+
+func scanSettings(dec *jsontext.Decoder, scan *nodeRawScan, kind jsontext.Kind) bool {
+	switch kind {
+	case jsontext.KindNull:
+		scan.settings = false
+		scan.favoriteField = false
+		scan.favoriteValue = false
+		return true
+	case jsontext.KindBeginObject:
+	default:
+		scan.favoriteTypeError = true
+		return skipJSONValue(dec, kind)
+	}
+	scan.settings = true
+	for {
+		key, err := dec.ReadToken()
+		if err != nil {
+			return false
+		}
+		if key.Kind() == jsontext.KindEndObject {
+			return true
+		}
+		if key.Kind() != jsontext.KindString {
+			return false
+		}
+		name := key.String()
+		if name != "favorite" {
+			if _, err := dec.ReadValue(); err != nil {
+				return false
+			}
+			continue
+		}
+		value, err := dec.ReadToken()
+		if err != nil {
+			return false
+		}
+		switch value.Kind() {
+		case jsontext.KindTrue, jsontext.KindFalse:
+			scan.favoriteField = true
+			scan.favoriteValue = value.Kind() == jsontext.KindTrue
+		case jsontext.KindNull:
+			scan.favoriteField = false
+			scan.favoriteValue = false
+		default:
+			scan.favoriteTypeError = true
+			if !skipJSONValue(dec, value.Kind()) {
+				return false
+			}
+		}
+	}
+}
+
+func scanNodeRawTokens(dec *jsontext.Decoder, wantSize, wantFavorite bool) nodeRawScan {
+	var scan nodeRawScan
 	tok, err := dec.ReadToken()
 	if err != nil || tok.Kind() != jsontext.KindBeginObject {
-		return 0, false
+		return scan
 	}
-	var size int64
-	present := false
-	for dec.PeekKind() != jsontext.KindEndObject {
+	for {
 		key, err := dec.ReadToken()
-		if err != nil || key.Kind() != jsontext.KindString {
-			return 0, false
+		if err != nil {
+			return scan
 		}
-		if !jsonKeyEqual(key.String(), "contentProperties") {
-			if err := dec.SkipValue(); err != nil {
-				return 0, false
+		if key.Kind() == jsontext.KindEndObject {
+			break
+		}
+		if key.Kind() != jsontext.KindString {
+			return scan
+		}
+		name := key.String()
+		isSize := wantSize && jsonKeyEqual(name, "contentProperties")
+		isFavorite := wantFavorite && jsonKeyEqual(name, "settings")
+		if !isSize && !isFavorite {
+			if _, err := dec.ReadValue(); err != nil {
+				return scan
 			}
 			continue
 		}
-		switch dec.PeekKind() {
-		case jsontext.KindNull:
-			if err := dec.SkipValue(); err != nil {
-				return 0, false
-			}
-			continue
-		case jsontext.KindBeginObject:
-		default:
-			return 0, false
+		value, err := dec.ReadToken()
+		if err != nil {
+			return scan
 		}
-		if tok, err = dec.ReadToken(); err != nil || tok.Kind() != jsontext.KindBeginObject {
-			return 0, false
+		var ok bool
+		if isSize {
+			ok = scanContentProperties(dec, &scan, value.Kind())
+		} else {
+			ok = scanSettings(dec, &scan, value.Kind())
 		}
-		for dec.PeekKind() != jsontext.KindEndObject {
-			key, err = dec.ReadToken()
-			if err != nil || key.Kind() != jsontext.KindString {
-				return 0, false
-			}
-			if !jsonKeyEqual(key.String(), "size") {
-				if err := dec.SkipValue(); err != nil {
-					return 0, false
-				}
-				continue
-			}
-			raw, err := dec.ReadValue()
-			if err != nil {
-				return 0, false
-			}
-			var parsed strictInt64
-			if parsed.UnmarshalJSON(raw) != nil {
-				size = 0
-				present = false
-				continue
-			}
-			size = int64(parsed)
-			present = true
+		if !ok {
+			return scan
 		}
-		if tok, err = dec.ReadToken(); err != nil || tok.Kind() != jsontext.KindEndObject {
-			return 0, false
-		}
-	}
-	tok, err = dec.ReadToken()
-	if err != nil || tok.Kind() != jsontext.KindEndObject {
-		return 0, false
 	}
 	if _, err = dec.ReadToken(); err != io.EOF {
+		return scan
+	}
+	scan.valid = true
+	return scan
+}
+
+func scanNodeRaw(data []byte, wantSize, wantFavorite bool) nodeRawScan {
+	pooled := explicitSizeDecoders.Get().(*explicitSizeDecoder)
+	pooled.reader.Reset(data)
+	pooled.dec.Reset(&pooled.reader, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	defer func() {
+		pooled.reader.Reset(nil)
+		explicitSizeDecoders.Put(pooled)
+	}()
+	return scanNodeRawTokens(pooled.dec, wantSize, wantFavorite)
+}
+
+func (s nodeRawScan) explicitSize() (int64, bool) {
+	if !s.valid || s.sizeTypeError {
 		return 0, false
 	}
-	return size, present
+	return s.size, s.sizePresent
+}
+
+func (s nodeRawScan) favoriteSettings() (settings, field, value, ok bool) {
+	if !s.valid || s.favoriteTypeError {
+		return false, false, false, false
+	}
+	return s.settings, s.favoriteField, s.favoriteValue, true
 }
 
 func rawExplicitSize(data []byte) (int64, bool) {
-	pooled := explicitSizeDecoders.Get().(*explicitSizeDecoder)
-	pooled.buf.Reset()
-	_, _ = pooled.buf.Write(data)
-	pooled.dec.Reset(&pooled.buf, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
-	defer func() {
-		pooled.buf.Reset()
-		explicitSizeDecoders.Put(pooled)
-	}()
-	return scanExplicitSize(pooled.dec)
-}
-
-// explicitBytes requires the remote size to be present rather than an SDK zero default.
-func explicitBytes(n *aphotos.Node) (int64, error) {
-	if n == nil || n.ContentProperties == nil {
-		return 0, &bridge.Error{Code: bridge.Unconfirmed}
-	}
-	value, ok := rawExplicitSize(n.Raw)
-	if !ok || value != n.ContentProperties.Size {
-		return 0, &bridge.Error{Code: bridge.Unconfirmed}
-	}
-	return value, nil
+	return scanNodeRaw(data, true, false).explicitSize()
 }
 
 // verifyOwnedFile proves FILE identity and ownership. AVAILABLE nodes must
 // also carry explicit digest and size evidence, optionally matching expect;
 // TRASH nodes need no content properties because their metadata may already
 // have been discarded.
-func verifyOwnedFile(n, root *aphotos.Node, expect *bridge.Content) (int64, error) {
+func verifyOwnedFileScan(n, root *aphotos.Node, expect *bridge.Content, scan nodeRawScan) (int64, error) {
 	if n == nil || n.ID == "" || n.Kind != aphotos.NodeKindFile ||
 		root.OwnerID == "" || n.OwnerID != root.OwnerID {
 		return 0, &bridge.Error{Code: bridge.Unconfirmed}
@@ -283,14 +387,22 @@ func verifyOwnedFile(n, root *aphotos.Node, expect *bridge.Content) (int64, erro
 		!validMD5(n.ContentProperties.MD5) || n.ContentProperties.Size < 0 {
 		return 0, &bridge.Error{Code: bridge.Unconfirmed}
 	}
-	size, err := explicitBytes(n)
-	if err != nil {
-		return 0, err
+	size, ok := scan.explicitSize()
+	if !ok || size != n.ContentProperties.Size {
+		return 0, &bridge.Error{Code: bridge.Unconfirmed}
 	}
 	if expect != nil && (size != expect.Size || !strings.EqualFold(n.ContentProperties.MD5, expect.MD5)) {
 		return 0, &bridge.Error{Code: bridge.Unconfirmed}
 	}
 	return size, nil
+}
+
+func verifyOwnedFile(n, root *aphotos.Node, expect *bridge.Content) (int64, error) {
+	var scan nodeRawScan
+	if n != nil {
+		scan = scanNodeRaw(n.Raw, true, false)
+	}
+	return verifyOwnedFileScan(n, root, expect, scan)
 }
 
 // verifiedMedia accepts a FILE whose content and ownership are authoritative.

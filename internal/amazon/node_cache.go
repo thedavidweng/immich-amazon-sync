@@ -6,7 +6,7 @@ import "sync"
 // ownership for this client. Entries are dropped on any write-path error so a
 // mutated or trashed folder is never trusted past its first failure.
 type xferNodeCache struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	parents map[string]bool
 }
 
@@ -15,8 +15,8 @@ func newXferNodeCache() xferNodeCache {
 }
 
 func (c *xferNodeCache) verified(parent string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.parents[parent]
 }
 

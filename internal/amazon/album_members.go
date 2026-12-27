@@ -3,6 +3,7 @@ package amazon
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // reconcileWorkers bounds metadata concurrency inside one membership change.
@@ -79,37 +80,29 @@ func (c *Client) reconcileVerifyMembers(ctx context.Context, members []string) e
 		reads = len(unique)
 	}
 	errs := make([]error, len(members))
-	indices := make(chan int)
+	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range min(reconcileWorkers, reads) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for position := range indices {
+			for {
+				position := int(next.Add(1) - 1)
+				if position >= reads {
+					return
+				}
 				i := position
 				if unique != nil {
 					i = unique[position]
+				}
+				if err := ctx.Err(); err != nil {
+					errs[i] = err
+					continue
 				}
 				_, errs[i] = c.GetNode(ctx, members[i])
 			}
 		}()
 	}
-feed:
-	for position := 0; position < reads; position++ {
-		select {
-		case indices <- position:
-		case <-ctx.Done():
-			for j := position; j < reads; j++ {
-				i := j
-				if unique != nil {
-					i = unique[j]
-				}
-				errs[i] = ctx.Err()
-			}
-			break feed
-		}
-	}
-	close(indices)
 	wg.Wait()
 	if first != nil {
 		for i, id := range members {

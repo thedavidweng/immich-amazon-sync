@@ -191,20 +191,32 @@ func TestParseFavoriteSettingsPreservesExactFavoriteKey(t *testing.T) {
 		raw             string
 		settings, field bool
 		value           bool
+		wantErr         bool
 	}{
-		"exact":            {`{"settings":{"favorite":true}}`, true, true, true},
-		"wrong-case-field": {`{"settings":{"Favorite":true}}`, true, false, false},
-		"wrong-case-root":  {`{"Settings":{"favorite":true}}`, true, true, true},
-		"delimiter-root":   {`{"set_tings":{"favorite":true}}`, false, false, false},
-		"missing-field":    {`{"settings":{"hidden":false}}`, true, false, false},
-		"null-field":       {`{"settings":{"favorite":null}}`, true, false, false},
-		"null-settings":    {`{"settings":null}`, false, false, false},
+		"exact":                   {raw: `{"settings":{"favorite":true}}`, settings: true, field: true, value: true},
+		"wrong-case-field":        {raw: `{"settings":{"Favorite":true}}`, settings: true},
+		"wrong-case-root":         {raw: `{"Settings":{"favorite":true}}`, settings: true, field: true, value: true},
+		"delimiter-root":          {raw: `{"set_tings":{"favorite":true}}`},
+		"missing-field":           {raw: `{"settings":{"hidden":false}}`, settings: true},
+		"null-field":              {raw: `{"settings":{"favorite":null}}`, settings: true},
+		"null-settings":           {raw: `{"settings":null}`},
+		"objects-merge":           {raw: `{"settings":{"favorite":true},"settings":{}}`, settings: true, field: true, value: true},
+		"null-resets-merge":       {raw: `{"settings":{"favorite":true},"settings":null,"settings":{}}`, settings: true},
+		"duplicate-last-wins":     {raw: `{"settings":{"favorite":true,"favorite":false}}`, settings: true, field: true},
+		"null-then-value":         {raw: `{"settings":{"favorite":null,"favorite":true}}`, settings: true, field: true, value: true},
+		"favorite-type-error":     {raw: `{"settings":{"favorite":1}}`, wantErr: true},
+		"favorite-object-error":   {raw: `{"settings":{"favorite":{"nested":true}}}`, wantErr: true},
+		"favorite-array-error":    {raw: `{"settings":{"favorite":[true]}}`, wantErr: true},
+		"favorite-error-survives": {raw: `{"settings":{"favorite":1},"settings":{"favorite":true}}`, wantErr: true},
+		"settings-type-error":     {raw: `{"settings":true,"settings":{"favorite":true}}`, wantErr: true},
+		"settings-array-error":    {raw: `{"settings":[{"favorite":true}],"settings":{"favorite":true}}`, wantErr: true},
+		"trailing-data":           {raw: `{"settings":{"favorite":true}} {}`, wantErr: true},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			settings, field, value, err := parseFavoriteSettings(&aphotos.Node{Raw: json.RawMessage(tt.raw)})
-			if err != nil || settings != tt.settings || field != tt.field || value != tt.value {
-				t.Fatalf("parseFavoriteSettings = %v, %v, %v, %v; want %v, %v, %v, nil", settings, field, value, err, tt.settings, tt.field, tt.value)
+			if (err != nil) != tt.wantErr || settings != tt.settings || field != tt.field || value != tt.value {
+				t.Fatalf("parseFavoriteSettings = %v, %v, %v, %v; want %v, %v, %v, err=%v", settings, field, value, err, tt.settings, tt.field, tt.value, tt.wantErr)
 			}
 		})
 	}
@@ -234,6 +246,8 @@ func TestRawExplicitSize(t *testing.T) {
 		"trailing-data":      {`{"contentProperties":{"size":3}} {}`, 0, false},
 		"duplicate-null":     {`{"contentProperties":null,"contentProperties":{"size":3}}`, 3, true},
 		"duplicate-bad":      {`{"contentProperties":{"size":3},"contentProperties":4}`, 0, false},
+		"array-bad":          {`{"contentProperties":[{"size":3}],"contentProperties":{"size":3}}`, 0, false},
+		"array-bad-after":    {`{"contentProperties":{"size":3},"contentProperties":[{"size":3}]}`, 0, false},
 		"duplicate-size":     {`{"contentProperties":{"size":null,"size":3}}`, 3, true},
 		"duplicate-size-bad": {`{"contentProperties":{"size":3,"size":null}}`, 0, false},
 		"invalid-utf8":       {"{\"x\":\"\xff\",\"contentProperties\":{\"size\":3}}", 3, true},

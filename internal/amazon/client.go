@@ -6,7 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thedavidweng/amazon-photos/pkg/aphotos"
@@ -15,8 +15,7 @@ import (
 
 type Client struct {
 	sdk      metadataSDK
-	mu       sync.Mutex
-	rootNode *aphotos.Node
+	rootNode atomic.Pointer[aphotos.Node]
 	cache    xferNodeCache
 }
 
@@ -178,9 +177,7 @@ func (c *Client) Probe(ctx context.Context) (bridge.Capabilities, error) {
 	if err != nil {
 		return bridge.Capabilities{}, err
 	}
-	c.mu.Lock()
-	c.rootNode = root
-	c.mu.Unlock()
+	c.rootNode.Store(root)
 	rc := c.sdk.RegionConfig()
 	return bridge.Capabilities{Region: string(rc.Region), Evidence: string(rc.Evidence), Identity: root.ID,
 		CaptureDate: CaptureDateCapability}, nil
@@ -207,19 +204,14 @@ func (c *Client) Usage(ctx context.Context) (bridge.Usage, error) {
 }
 
 func (c *Client) root(ctx context.Context) (*aphotos.Node, error) {
-	c.mu.Lock()
-	cached := c.rootNode
-	c.mu.Unlock()
-	if cached != nil {
+	if cached := c.rootNode.Load(); cached != nil {
 		return cached, nil
 	}
 	node, err := c.fetchRoot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	c.rootNode = node
-	c.mu.Unlock()
+	c.rootNode.Store(node)
 	return node, nil
 }
 
@@ -248,44 +240,42 @@ func classify(err error) error {
 	if remote, ok := errors.AsType[*bridge.Error](err); ok {
 		return remote
 	}
-	var auth *aphotos.AuthenticationError
-	var permission *aphotos.PermissionError
-	var invalid *aphotos.InvalidFilterError
-	var rate *aphotos.RateLimitError
-	var missing *aphotos.NotFoundError
-	var conflict *aphotos.ConflictError
-	var transient *aphotos.TransientNetworkError
-	var partial *aphotos.PartialResultError
-	switch {
-	case errors.As(err, &auth):
+	if _, ok := errors.AsType[*aphotos.AuthenticationError](err); ok {
 		return &bridge.Error{Code: bridge.Authentication}
-	case errors.As(err, &rate):
+	}
+	if rate, ok := errors.AsType[*aphotos.RateLimitError](err); ok {
 		return &bridge.Error{Code: bridge.RateLimit, RetryAfter: rate.RetryAfter}
-	case errors.As(err, &transient):
+	}
+	if transient, ok := errors.AsType[*aphotos.TransientNetworkError](err); ok {
 		// 507 is an explicit capacity rejection, not a transient network
 		// failure. Other 5xx responses remain retryable.
 		if transient.StatusCode == http.StatusInsufficientStorage {
 			return &bridge.Error{Code: bridge.Quota}
 		}
 		return &bridge.Error{Code: bridge.Unavailable, RetryAfter: transient.RetryAfter}
-	case errors.As(err, &permission):
+	}
+	if permission, ok := errors.AsType[*aphotos.PermissionError](err); ok {
 		if quotaMessage(permission.Message) {
 			return &bridge.Error{Code: bridge.Quota}
 		}
 		return &bridge.Error{Code: bridge.Permission}
-	case errors.As(err, &invalid):
+	}
+	if invalid, ok := errors.AsType[*aphotos.InvalidFilterError](err); ok {
 		if quotaMessage(invalid.Message) {
 			return &bridge.Error{Code: bridge.Quota}
 		}
 		return &bridge.Error{Code: bridge.Protocol}
-	case errors.As(err, &conflict):
+	}
+	if conflict, ok := errors.AsType[*aphotos.ConflictError](err); ok {
 		if quotaMessage(conflict.Message) {
 			return &bridge.Error{Code: bridge.Quota}
 		}
 		return &bridge.Error{Code: bridge.Conflict}
-	case errors.As(err, &missing):
+	}
+	if _, ok := errors.AsType[*aphotos.NotFoundError](err); ok {
 		return &bridge.Error{Code: bridge.NotFound}
-	case errors.As(err, &partial):
+	}
+	if _, ok := errors.AsType[*aphotos.PartialResultError](err); ok {
 		return &bridge.Error{Code: bridge.Unconfirmed}
 	}
 	return &bridge.Error{Code: bridge.Protocol}
