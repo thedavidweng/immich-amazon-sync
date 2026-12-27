@@ -82,6 +82,19 @@ const cookieName = "immich_admin"
 //go:embed calsans-latin.woff2
 var displayFont []byte
 
+var pageBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func pageBuffer() *bytes.Buffer {
+	body := pageBuffers.Get().(*bytes.Buffer)
+	body.Reset()
+	return body
+}
+
+func releasePageBuffer(body *bytes.Buffer) {
+	body.Reset()
+	pageBuffers.Put(body)
+}
+
 func New(backend Backend, options Options) (http.Handler, error) {
 	credential, err := config.ReadSecret(options.CredentialFile)
 	if err != nil {
@@ -101,7 +114,7 @@ func New(backend Backend, options Options) (http.Handler, error) {
 	d.mux.HandleFunc("GET /{$}", d.index)
 	d.mux.HandleFunc("GET /admin.css", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		_, _ = w.Write([]byte(stylesheet))
+		_, _ = w.Write(stylesheetBytes)
 	})
 	d.mux.HandleFunc("GET /calsans.woff2", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "font/woff2")
@@ -228,24 +241,28 @@ func (d *dashboard) form(w http.ResponseWriter, r *http.Request, entry session) 
 
 func (d *dashboard) fail(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Connection", "close")
-	var body bytes.Buffer
-	if err := d.pages.ExecuteTemplate(&body, "error", code); err != nil {
+	body := pageBuffer()
+	if err := d.pages.ExecuteTemplate(body, "error", code); err != nil {
+		releasePageBuffer(body)
 		http.Error(w, "page_unavailable", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(body.Bytes())
+	releasePageBuffer(body)
 }
 
 func (d *dashboard) render(w http.ResponseWriter, name string, value any) {
-	var body bytes.Buffer
-	if err := d.pages.ExecuteTemplate(&body, name, value); err != nil {
+	body := pageBuffer()
+	if err := d.pages.ExecuteTemplate(body, name, value); err != nil {
+		releasePageBuffer(body)
 		d.fail(w, http.StatusInternalServerError, "page_unavailable")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(body.Bytes())
+	releasePageBuffer(body)
 }
 
 func (d *dashboard) loginPage(w http.ResponseWriter, r *http.Request) {

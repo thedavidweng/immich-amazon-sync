@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
@@ -16,7 +15,37 @@ import (
 	"github.com/thedavidweng/immich-amazon-sync/internal/workflow"
 )
 
-var eventUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
+func isUUIDv4(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		case 14:
+			if c != '4' {
+				return false
+			}
+		case 19:
+			if c != '8' && c != '9' && c != 'a' && c != 'b' && c != 'A' && c != 'B' {
+				return false
+			}
+		default:
+			if !isHexDigit(c) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f'
+}
 
 func (s *Service) event(w http.ResponseWriter, r *http.Request) {
 	accountID := r.PathValue("account")
@@ -86,7 +115,7 @@ func (s *Service) event(w http.ResponseWriter, r *http.Request) {
 		}
 		id = data.Asset.ID
 	}
-	if !eventUUID.MatchString(id) {
+	if !isUUIDv4(id) {
 		writeHealth(w, http.StatusBadRequest, "invalid_event")
 		return
 	}

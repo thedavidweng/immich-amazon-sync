@@ -192,7 +192,7 @@ func (s *Set) Open(sourcePath string) (*File, Outcome) {
 func (s *Set) match(p string) *root {
 	for i := range s.roots {
 		r := &s.roots[i]
-		if p == r.immich || strings.HasPrefix(p, r.immich+"/") {
+		if p == r.immich || len(p) > len(r.immich) && p[len(r.immich)] == '/' && strings.HasPrefix(p, r.immich) {
 			return r
 		}
 	}

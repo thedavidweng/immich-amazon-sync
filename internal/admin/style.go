@@ -129,3 +129,5 @@ label>.note{display:block;margin-top:6px;font-weight:400}
 @media(max-width:340px){.facts{grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 `
+
+var stylesheetBytes = []byte(stylesheet)

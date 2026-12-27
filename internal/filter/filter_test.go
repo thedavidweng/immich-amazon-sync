@@ -1,6 +1,9 @@
 package filter_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"testing"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
@@ -180,6 +183,33 @@ func TestPolicyFingerprintTracksEffectiveRules(t *testing.T) {
 	tagsB := filter.Policy{ExcludedTags: []string{tagID, "cccccccc-cccc-4ccc-8ccc-cccccccccccc"}}.Normalize()
 	if tagsA.Fingerprint() != tagsB.Fingerprint() {
 		t.Fatal("tag order changed the policy fingerprint")
+	}
+}
+
+func TestPolicyFingerprintMatchesCanonicalNormalizedJSON(t *testing.T) {
+	for name, policy := range map[string]filter.Policy{
+		"default": {},
+		"full": {
+			MediaTypes: []string{"video", " IMAGE ", "image"}, MaxOriginalBytes: 10,
+			SkipRAW: true, IncludeArchived: new(false),
+			ExcludedTags: []string{tagID, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", tagID},
+		},
+		"unordered tags": {
+			MediaTypes:   []string{"image"},
+			ExcludedTags: []string{"cccccccc-cccc-4ccc-8ccc-cccccccccccc", tagID},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			normalized := policy.Normalize()
+			data, err := json.Marshal(normalized)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(data)
+			if got, want := policy.Fingerprint(), hex.EncodeToString(sum[:]); got != want {
+				t.Fatalf("fingerprint = %q, want canonical %q", got, want)
+			}
+		})
 	}
 }
 

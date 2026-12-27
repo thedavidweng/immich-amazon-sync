@@ -9,6 +9,23 @@ import (
 	"github.com/thedavidweng/immich-amazon-sync/internal/syncer"
 )
 
+func TestCountFormatsIntegerThousands(t *testing.T) {
+	for value, want := range map[any]string{
+		0:                 "0",
+		999:               "999",
+		1000:              "1,000",
+		1234567:           "1,234,567",
+		int64(-123):       "-123",
+		int64(-1234567):   "-1,234,567",
+		uint64(1<<64 - 1): "18,446,744,073,709,551,615",
+		"1234":            "1,234",
+	} {
+		if got := count(value); got != want {
+			t.Errorf("count(%v) = %q, want %q", value, got, want)
+		}
+	}
+}
+
 // The dashboard must show the same scheduling hint as the CLI and HTTP status:
 // the next attempt, or an explicit "none scheduled".
 func TestDashboardRendersNextAttempt(t *testing.T) {

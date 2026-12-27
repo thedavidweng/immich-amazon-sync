@@ -15,11 +15,73 @@ func parsePages() *template.Template {
 
 // count groups thousands so large queue numbers scan at a glance.
 func count(n any) string {
-	s := fmt.Sprint(n)
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
+	var number [20]byte
+	var digits []byte
+	switch value := n.(type) {
+	case int:
+		digits = strconv.AppendInt(number[:0], int64(value), 10)
+	case int8:
+		digits = strconv.AppendInt(number[:0], int64(value), 10)
+	case int16:
+		digits = strconv.AppendInt(number[:0], int64(value), 10)
+	case int32:
+		digits = strconv.AppendInt(number[:0], int64(value), 10)
+	case int64:
+		digits = strconv.AppendInt(number[:0], value, 10)
+	case uint:
+		digits = strconv.AppendUint(number[:0], uint64(value), 10)
+	case uint8:
+		digits = strconv.AppendUint(number[:0], uint64(value), 10)
+	case uint16:
+		digits = strconv.AppendUint(number[:0], uint64(value), 10)
+	case uint32:
+		digits = strconv.AppendUint(number[:0], uint64(value), 10)
+	case uint64:
+		digits = strconv.AppendUint(number[:0], value, 10)
+	case uintptr:
+		digits = strconv.AppendUint(number[:0], uint64(value), 10)
+	default:
+		return groupCountString(fmt.Sprint(n))
 	}
-	return s
+	return groupCountBytes(digits)
+}
+
+func groupCountBytes(raw []byte) string {
+	start := 0
+	if raw[0] == '-' {
+		start = 1
+	}
+	width := len(raw) - start
+	var out [27]byte
+	position := 0
+	if start == 1 {
+		out[0] = '-'
+		position = 1
+	}
+	for i := 0; i < width; i++ {
+		if i > 0 && (width-i)%3 == 0 {
+			out[position] = ','
+			position++
+		}
+		out[position] = raw[start+i]
+		position++
+	}
+	return string(out[:position])
+}
+
+func groupCountString(value string) string {
+	if len(value) <= 3 {
+		return value
+	}
+	var out strings.Builder
+	out.Grow(len(value) + (len(value)-1)/3)
+	for i := 0; i < len(value); i++ {
+		if i > 0 && (len(value)-i)%3 == 0 {
+			out.WriteByte(',')
+		}
+		out.WriteByte(value[i])
+	}
+	return out.String()
 }
 
 // size renders a byte count in decimal units, matching how Amazon reports storage.

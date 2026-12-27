@@ -12,21 +12,21 @@ import (
 	"github.com/thedavidweng/immich-amazon-sync/internal/direct"
 )
 
-func write(t *testing.T, path, content string) {
-	t.Helper()
+func write(tb testing.TB, path, content string) {
+	tb.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 }
 
-func roots(t *testing.T, host string) *direct.Set {
-	t.Helper()
+func roots(tb testing.TB, host string) *direct.Set {
+	tb.Helper()
 	set, err := direct.New([]direct.Root{{ImmichPath: "/immich/upload", HostPath: host}})
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
 	return set
 }
@@ -241,5 +241,25 @@ func TestInvalidMappingsAreRejected(t *testing.T) {
 				t.Fatalf("accepted an unsafe mapping: %v", err)
 			}
 		})
+	}
+}
+
+var benchmarkDirectOutcome direct.Outcome
+
+func BenchmarkDirectOpen(b *testing.B) {
+	host := b.TempDir()
+	write(b, filepath.Join(host, "library", "photo.jpg"), "original bytes")
+	set := roots(b, host)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		f, outcome := set.Open("/immich/upload/library/photo.jpg")
+		if outcome != direct.Opened {
+			b.Fatalf("open: %q", outcome)
+		}
+		if err := f.Close(); err != nil {
+			b.Fatal(err)
+		}
+		benchmarkDirectOutcome = outcome
 	}
 }

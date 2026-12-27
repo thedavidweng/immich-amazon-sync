@@ -35,17 +35,6 @@ func IsReason(code string) bool { return slices.Contains(reasons, code) }
 // AllReasons returns the finite filter exclusion reasons.
 func AllReasons() []string { return append([]string(nil), reasons...) }
 
-// rawExtensions is the documented skip-RAW list. It is matched against the
-// lowercased original filename extension, never against an assumed MIME type.
-var rawExtensions = map[string]bool{
-	".3fr": true, ".ari": true, ".arw": true, ".bay": true, ".cr2": true,
-	".cr3": true, ".crw": true, ".dcr": true, ".dng": true, ".erf": true,
-	".fff": true, ".gpr": true, ".iiq": true, ".k25": true, ".kdc": true,
-	".mef": true, ".mos": true, ".mrw": true, ".nef": true, ".nrw": true,
-	".orf": true, ".pef": true, ".raf": true, ".raw": true, ".rw2": true,
-	".rwl": true, ".sr2": true, ".srf": true, ".srw": true, ".x3f": true,
-}
-
 // Policy is the effective per-account eligibility policy.
 //
 // MediaTypes defaults to images only, preserving the historical default.
@@ -110,11 +99,51 @@ func (p Policy) Validate() error {
 	return nil
 }
 
+var defaultMediaTypes = []string{"image"}
+
+type fingerprintPolicy struct {
+	MediaTypes       []string `json:"media_types,omitempty"`
+	MaxOriginalBytes int64    `json:"max_original_bytes,omitempty"`
+	SkipRAW          bool     `json:"skip_raw,omitempty"`
+	IncludeArchived  bool     `json:"include_archived"`
+	ExcludedTags     []string `json:"excluded_tags,omitempty"`
+}
+
+func canonicalStrings(values, fallback []string) []string {
+	if len(values) == 0 {
+		return fallback
+	}
+	canonical := true
+	previous := ""
+	for i, value := range values {
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized != value || i > 0 && previous >= normalized {
+			canonical = false
+			break
+		}
+		previous = normalized
+	}
+	if canonical {
+		return values
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		out = append(out, strings.ToLower(strings.TrimSpace(value)))
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // Fingerprint identifies the effective policy so the engine can requeue
 // previously filtered Assets only when the rules actually change.
 func (p Policy) Fingerprint() string {
-	normalized := p.Normalize()
-	data, _ := json.Marshal(normalized) // struct of scalar fields cannot fail
+	data, _ := json.Marshal(fingerprintPolicy{
+		MediaTypes:       canonicalStrings(p.MediaTypes, defaultMediaTypes),
+		MaxOriginalBytes: p.MaxOriginalBytes,
+		SkipRAW:          p.SkipRAW,
+		IncludeArchived:  p.ArchivedIncluded(),
+		ExcludedTags:     canonicalStrings(p.ExcludedTags, nil),
+	})
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -160,7 +189,7 @@ func (p Policy) exclude(a bridge.Asset, companion bool) string {
 			return TagUnavailable
 		}
 		for _, tag := range a.Tags {
-			if slices.Contains(p.ExcludedTags, tag.ID) {
+			if _, found := slices.BinarySearch(p.ExcludedTags, tag.ID); found {
 				return Tag
 			}
 		}
@@ -171,7 +200,7 @@ func (p Policy) exclude(a bridge.Asset, companion bool) string {
 // Includes reports whether the normalized media type is included.
 func (p Policy) Includes(media string) bool {
 	for _, value := range p.MediaTypes {
-		if strings.EqualFold(value, media) {
+		if value == media || strings.EqualFold(value, media) {
 			return true
 		}
 	}
@@ -194,6 +223,8 @@ func mediaKind(a bridge.Asset) string {
 	return ""
 }
 
+// isRAWExtension matches the documented skip-RAW list against the lowercased
+// original filename extension, never an assumed MIME type.
 func isRAWExtension(name string) bool {
 	extension := filepath.Ext(name)
 	if len(extension) != 4 {
@@ -207,7 +238,13 @@ func isRAWExtension(name string) bool {
 		}
 		lower[i] = c
 	}
-	return rawExtensions[string(lower[:])]
+	switch string(lower[:]) {
+	case ".3fr", ".ari", ".arw", ".bay", ".cr2", ".cr3", ".crw", ".dcr", ".dng", ".erf",
+		".fff", ".gpr", ".iiq", ".k25", ".kdc", ".mef", ".mos", ".mrw", ".nef", ".nrw",
+		".orf", ".pef", ".raf", ".raw", ".rw2", ".rwl", ".sr2", ".srf", ".srw", ".x3f":
+		return true
+	}
+	return false
 }
 
 // stableID accepts the UUID shape the pinned Immich TagResponseDto uses for

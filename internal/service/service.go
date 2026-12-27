@@ -141,7 +141,24 @@ func (s *Service) Handler() *http.ServeMux { return s.mux }
 func writeHealth(w http.ResponseWriter, status int, value string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"status": value})
+	_, _ = io.WriteString(w, `{"status":"`)
+	if simpleJSONString(value) {
+		_, _ = io.WriteString(w, value)
+	} else {
+		encoded, _ := json.Marshal(value)
+		_, _ = w.Write(encoded[1 : len(encoded)-1])
+	}
+	_, _ = io.WriteString(w, `"}`+"\n")
+}
+
+func simpleJSONString(value string) bool {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) Close() error {

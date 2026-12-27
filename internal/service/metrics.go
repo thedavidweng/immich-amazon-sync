@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/config"
 	"github.com/thedavidweng/immich-amazon-sync/internal/syncer"
@@ -52,7 +54,7 @@ func (s *Service) metrics(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	_, _ = io.WriteString(w, renderMetrics(report))
+	writeMetrics(w, report)
 }
 
 // statusJSON serves the same durable report as `status --json` and the
@@ -81,16 +83,19 @@ func metricLabel(value string) string {
 	if len(value) > 64 {
 		return "other"
 	}
-	for _, r := range value {
-		if r != '_' && (r < 'a' || r > 'z') && (r < '0' || r > '9') {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c != '_' && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 			return "other"
 		}
 	}
 	return value
 }
 
+var metricsBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
 type metricWriter struct {
-	b strings.Builder
+	b *bytes.Buffer
 }
 
 func (m *metricWriter) family(name, help, kind string) {
@@ -105,26 +110,52 @@ func (m *metricWriter) family(name, help, kind string) {
 	m.b.WriteByte('\n')
 }
 
-func (m *metricWriter) series(name string, value int64, labels ...string) {
-	m.b.WriteString(name)
-	if len(labels) > 0 {
-		m.b.WriteByte('{')
-		for i := 0; i+1 < len(labels); i += 2 {
-			if i > 0 {
-				m.b.WriteByte(',')
-			}
-			m.b.WriteString(labels[i])
-			m.b.WriteByte('=')
-			m.b.WriteByte('"')
-			m.b.WriteString(metricLabel(labels[i+1]))
-			m.b.WriteByte('"')
-		}
-		m.b.WriteByte('}')
-	}
-	m.b.WriteByte(' ')
+func appendMetricLabel(out []byte, key, value string) []byte {
+	out = append(out, key...)
+	out = append(out, '=', '"')
+	out = append(out, metricLabel(value)...)
+	return append(out, '"')
+}
+
+func (m *metricWriter) writeSeries(out []byte, value int64) {
+	out = append(out, ' ')
 	var number [20]byte
-	_, _ = m.b.Write(strconv.AppendInt(number[:0], value, 10))
-	m.b.WriteByte('\n')
+	out = append(out, strconv.AppendInt(number[:0], value, 10)...)
+	out = append(out, '\n')
+	_, _ = m.b.Write(out)
+}
+
+func (m *metricWriter) series1(name string, value int64, key1, value1 string) {
+	var line [384]byte
+	out := append(line[:0], name...)
+	out = append(out, '{')
+	out = appendMetricLabel(out, key1, value1)
+	out = append(out, '}')
+	m.writeSeries(out, value)
+}
+
+func (m *metricWriter) series2(name string, value int64, key1, value1, key2, value2 string) {
+	var line [384]byte
+	out := append(line[:0], name...)
+	out = append(out, '{')
+	out = appendMetricLabel(out, key1, value1)
+	out = append(out, ',')
+	out = appendMetricLabel(out, key2, value2)
+	out = append(out, '}')
+	m.writeSeries(out, value)
+}
+
+func (m *metricWriter) series3(name string, value int64, key1, value1, key2, value2, key3, value3 string) {
+	var line [384]byte
+	out := append(line[:0], name...)
+	out = append(out, '{')
+	out = appendMetricLabel(out, key1, value1)
+	out = append(out, ',')
+	out = appendMetricLabel(out, key2, value2)
+	out = append(out, ',')
+	out = appendMetricLabel(out, key3, value3)
+	out = append(out, '}')
+	m.writeSeries(out, value)
 }
 
 func boolInt(value bool) int64 {
@@ -189,8 +220,28 @@ var categories = []string{"photo", "video", "other"}
 // are limited to the hashed account and finite state, reason, code, mode and
 // category vocabularies; filenames, asset IDs, URLs and secrets never appear.
 func renderMetrics(report Report) string {
-	var m metricWriter
-	m.b.Grow(2048 + len(report.Accounts)*8192)
+	body := renderMetricsBuffer(report)
+	text := body.String()
+	releaseMetricsBuffer(body)
+	return text
+}
+
+func releaseMetricsBuffer(body *bytes.Buffer) {
+	body.Reset()
+	metricsBuffers.Put(body)
+}
+
+func writeMetrics(w io.Writer, report Report) {
+	body := renderMetricsBuffer(report)
+	_, _ = w.Write(body.Bytes())
+	releaseMetricsBuffer(body)
+}
+
+func renderMetricsBuffer(report Report) *bytes.Buffer {
+	body := metricsBuffers.Get().(*bytes.Buffer)
+	body.Reset()
+	body.Grow(2048 + len(report.Accounts)*8192)
+	m := metricWriter{b: body}
 	m.family("immich_amazon_sync_account_available", "Durable status could be read for this account.", "gauge")
 	m.family("immich_amazon_sync_media", "Media count by durable lifecycle state.", "gauge")
 	m.family("immich_amazon_sync_errors", "Recorded finite error codes.", "gauge")
@@ -213,61 +264,67 @@ func renderMetrics(report Report) string {
 
 	for _, account := range report.Accounts {
 		available := account.Code == "ok"
-		m.series("immich_amazon_sync_account_available", boolInt(available), "account", account.Account)
+		m.series1("immich_amazon_sync_account_available", boolInt(available), "account", account.Account)
 		st := account.Status
 		for _, entry := range mediaStates {
-			m.series("immich_amazon_sync_media", int64(entry.value(st)), "account", account.Account, "state", entry.state)
+			m.series2("immich_amazon_sync_media", int64(entry.value(st)), "account", account.Account, "state", entry.state)
 		}
 		m.writeCounts("immich_amazon_sync_errors", account.Account, st.Errors, "code")
 		m.writeCounts("immich_amazon_sync_exclusions", account.Account, st.Exclusions, "reason")
 		for _, entry := range favoriteStates {
-			m.series("immich_amazon_sync_favorites", int64(entry.value(st)), "account", account.Account, "state", entry.state)
+			m.series2("immich_amazon_sync_favorites", int64(entry.value(st)), "account", account.Account, "state", entry.state)
 		}
 		for _, entry := range albumStates {
-			m.series("immich_amazon_sync_albums", int64(entry.value(st)), "account", account.Account, "state", entry.state)
+			m.series2("immich_amazon_sync_albums", int64(entry.value(st)), "account", account.Account, "state", entry.state)
 		}
 		for _, entry := range associationStates {
-			m.series("immich_amazon_sync_associations", int64(entry.value(st)), "account", account.Account, "state", entry.state)
+			m.series2("immich_amazon_sync_associations", int64(entry.value(st)), "account", account.Account, "state", entry.state)
 		}
-		m.series("immich_amazon_sync_events", int64(st.EventsPending), "account", account.Account, "state", "pending")
-		m.series("immich_amazon_sync_events", int64(st.EventsFailed), "account", account.Account, "state", "failed")
-		m.series("immich_amazon_sync_workflow", 1, "account", account.Account,
+		m.series2("immich_amazon_sync_events", int64(st.EventsPending), "account", account.Account, "state", "pending")
+		m.series2("immich_amazon_sync_events", int64(st.EventsFailed), "account", account.Account, "state", "failed")
+		m.series3("immich_amazon_sync_workflow", 1, "account", account.Account,
 			"state", orNoneValue(st.Workflow, "disabled"), "code", orNoneValue(st.WorkflowCode, "none"))
-		m.series("immich_amazon_sync_transfer_window_open", boolInt(st.TransferWindow == nil || st.TransferWindow.Open),
+		m.series1("immich_amazon_sync_transfer_window_open", boolInt(st.TransferWindow == nil || st.TransferWindow.Open),
 			"account", account.Account)
-		m.series("immich_amazon_sync_live_photo_pairs", int64(st.PairsComplete), "account", account.Account, "state", "complete")
-		m.series("immich_amazon_sync_live_photo_pairs", int64(st.PairsIncomplete), "account", account.Account, "state", "incomplete")
-		m.series("immich_amazon_sync_source_bytes_total", st.Direct.BytesAvoided, "account", account.Account, "mode", "direct")
-		m.series("immich_amazon_sync_source_bytes_total", st.Direct.APIBytes, "account", account.Account, "mode", "api")
-		m.series("immich_amazon_sync_direct_reads_total", int64(st.Direct.Reads), "account", account.Account)
+		m.series2("immich_amazon_sync_live_photo_pairs", int64(st.PairsComplete), "account", account.Account, "state", "complete")
+		m.series2("immich_amazon_sync_live_photo_pairs", int64(st.PairsIncomplete), "account", account.Account, "state", "incomplete")
+		m.series2("immich_amazon_sync_source_bytes_total", st.Direct.BytesAvoided, "account", account.Account, "mode", "direct")
+		m.series2("immich_amazon_sync_source_bytes_total", st.Direct.APIBytes, "account", account.Account, "mode", "api")
+		m.series1("immich_amazon_sync_direct_reads_total", int64(st.Direct.Reads), "account", account.Account)
 		m.writeCounts("immich_amazon_sync_direct_fallbacks_total", account.Account, st.Direct.Fallbacks, "reason")
 		m.writeCounts("immich_amazon_sync_direct_failures_total", account.Account, st.Direct.Failures, "reason")
-		m.series("immich_amazon_sync_usage_state", 1, "account", account.Account, "state", orNoneValue(st.Usage.State, "unavailable"))
+		m.series2("immich_amazon_sync_usage_state", 1, "account", account.Account, "state", orNoneValue(st.Usage.State, "unavailable"))
 		for _, category := range categories {
 			usage := st.Usage.Categories[category]
-			m.series("immich_amazon_sync_usage_bytes", usage.Billable.Bytes, "account", account.Account, "category", category, "kind", "billable")
-			m.series("immich_amazon_sync_usage_bytes", usage.Total.Bytes, "account", account.Account, "category", category, "kind", "total")
-			m.series("immich_amazon_sync_usage_items", usage.Billable.Count, "account", account.Account, "category", category, "kind", "billable")
-			m.series("immich_amazon_sync_usage_items", usage.Total.Count, "account", account.Account, "category", category, "kind", "total")
+			m.series3("immich_amazon_sync_usage_bytes", usage.Billable.Bytes, "account", account.Account, "category", category, "kind", "billable")
+			m.series3("immich_amazon_sync_usage_bytes", usage.Total.Bytes, "account", account.Account, "category", category, "kind", "total")
+			m.series3("immich_amazon_sync_usage_items", usage.Billable.Count, "account", account.Account, "category", category, "kind", "billable")
+			m.series3("immich_amazon_sync_usage_items", usage.Total.Count, "account", account.Account, "category", category, "kind", "total")
 		}
-		m.series("immich_amazon_sync_usage_hold", boolInt(st.Usage.QuotaHold), "account", account.Account, "kind", "quota")
-		m.series("immich_amazon_sync_usage_hold", boolInt(st.Usage.VideoHold), "account", account.Account, "kind", "video")
-		m.series("immich_amazon_sync_usage_hold", boolInt(st.Usage.VideoThresholdExceeded), "account", account.Account, "kind", "video_threshold")
+		m.series2("immich_amazon_sync_usage_hold", boolInt(st.Usage.QuotaHold), "account", account.Account, "kind", "quota")
+		m.series2("immich_amazon_sync_usage_hold", boolInt(st.Usage.VideoHold), "account", account.Account, "kind", "video")
+		m.series2("immich_amazon_sync_usage_hold", boolInt(st.Usage.VideoThresholdExceeded), "account", account.Account, "kind", "video_threshold")
 	}
-	return m.b.String()
+	return body
 }
 
 // writeCounts emits a sorted, zero-suppressed count series family.
 func (m *metricWriter) writeCounts(name, account string, counts map[string]int, label string) {
+	if len(counts) == 0 {
+		return
+	}
 	keys := make([]string, 0, len(counts))
 	for key, count := range counts {
 		if count > 0 {
 			keys = append(keys, key)
 		}
 	}
+	if len(keys) == 0 {
+		return
+	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		m.series(name, int64(counts[key]), "account", account, label, key)
+		m.series2(name, int64(counts[key]), "account", account, label, key)
 	}
 }
 
