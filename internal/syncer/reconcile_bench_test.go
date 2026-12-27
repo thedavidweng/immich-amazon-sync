@@ -187,6 +187,56 @@ func BenchmarkSweepFavorites64(b *testing.B) {
 	}
 }
 
+func BenchmarkSweepDeletions64(b *testing.B) {
+	store := benchStore(b)
+	const count = 64
+	tx, err := store.db.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO assets(account_id,id,metadata,state,prior_state,md5,sha1,size,node_id)
+		VALUES('account',?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range count {
+		id := fmt.Sprintf("trash-%05d", i)
+		if _, err := stmt.Exec(id, `{"id":"`+id+`","name":"`+id+`.jpg","mime":"image/jpeg"}`,
+			"delete_pending", "confirmed", fmt.Sprintf("md5-%05d", i), "sha", int64(100+i), fmt.Sprintf("node-%05d", i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := range count * 9 {
+		id := fmt.Sprintf("keep-%05d", i)
+		if _, err := stmt.Exec(id, `{"id":"`+id+`","name":"`+id+`.jpg","mime":"image/jpeg"}`,
+			"confirmed", "", fmt.Sprintf("keep-md5-%05d", i), "sha", int64(100+i), fmt.Sprintf("keep-node-%05d", i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := errors.Join(stmt.Close(), tx.Commit()); err != nil {
+		b.Fatal(err)
+	}
+	target := &reconcileBenchTarget{latency: time.Millisecond}
+	e := reconcileBenchEngine(store, target)
+	e.opts.Deletions = true
+	ctx := context.Background()
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		if _, err := store.db.Exec(`UPDATE assets SET state='delete_pending',prior_state='confirmed',
+			error_code='',attempts=0,next_at=0 WHERE id LIKE 'trash-%'`); err != nil {
+			b.Fatal(err)
+		}
+		target.mu.Lock()
+		target.trashed = 0
+		target.mu.Unlock()
+		b.StartTimer()
+		if err := e.sweepDeletions(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 type reconcileBatchFailureTarget struct {
 	bridge.Target
 	mu      sync.Mutex

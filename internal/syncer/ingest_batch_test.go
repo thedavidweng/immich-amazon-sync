@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/thedavidweng/immich-amazon-sync/internal/bridge"
+	"github.com/thedavidweng/immich-amazon-sync/internal/filter"
 )
 
 func ingestTestStore(t *testing.T) *Store {
@@ -31,6 +32,9 @@ func TestIngestDiscoverBatchWritesPage(t *testing.T) {
 	assets := []bridge.Asset{
 		{ID: "asset-1", Name: "one.jpg", MIME: "image/jpeg", Kind: "IMAGE", Size: 10},
 		{ID: "asset-2", Name: "two.jpg", MIME: "image/jpeg", Kind: "IMAGE", Size: 20},
+	}
+	if err := e.ingestPrewarm(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	tx, err := store.db.Begin()
 	if err != nil {
@@ -65,6 +69,9 @@ func TestIngestDiscoverBatchWritesPage(t *testing.T) {
 func TestIngestDiscoverBatchRejectsMalformedAsset(t *testing.T) {
 	store := ingestTestStore(t)
 	e := &Engine{store: store, opts: Options{AccountID: "account"}}
+	if err := e.ingestPrewarm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	tx, err := store.db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -76,6 +83,53 @@ func TestIngestDiscoverBatchRejectsMalformedAsset(t *testing.T) {
 	}
 }
 
+func TestIngestBatchUpdatesExistingRows(t *testing.T) {
+	store := ingestTestStore(t)
+	e := &Engine{store: store, opts: Options{AccountID: "account", Filters: filter.Policy{MediaTypes: []string{"image"}}}}
+	if _, err := store.db.Exec(`INSERT INTO assets(account_id,id,metadata,state) VALUES
+		('account','asset-1','{}','pending'),('account','asset-2','{}','pending')`); err != nil {
+		t.Fatal(err)
+	}
+	favorite := true
+	assets := []bridge.Asset{
+		{ID: "asset-1", Name: "one \"quote\" \\newline\nü.jpg", MIME: "image/jpeg", Kind: "IMAGE", Size: 10, Favorite: &favorite},
+		{ID: "asset-2", Name: "two.jpg", MIME: "image/jpeg", Kind: "IMAGE", Size: 20, ExcludedReason: "hidden"},
+	}
+	if err := e.ingestPrewarm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := store.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ingestBatch(t.Context(), tx, assets); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(assets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metadata, state, exclusion string
+	var storedFavorite int
+	if err := store.db.QueryRow(`SELECT metadata,favorite,state,exclusion FROM assets
+		WHERE account_id='account' AND id='asset-1'`).Scan(&metadata, &storedFavorite, &state, &exclusion); err != nil {
+		t.Fatal(err)
+	}
+	if metadata != string(encoded) || storedFavorite != 1 || state != "pending" || exclusion != "" {
+		t.Fatalf("first row: metadata=%s favorite=%d state=%s exclusion=%s", metadata, storedFavorite, state, exclusion)
+	}
+	if err := store.db.QueryRow(`SELECT favorite,state,exclusion FROM assets
+		WHERE account_id='account' AND id='asset-2'`).Scan(&storedFavorite, &state, &exclusion); err != nil {
+		t.Fatal(err)
+	}
+	if storedFavorite != -1 || state != "skipped" || exclusion != "hidden" {
+		t.Fatalf("second row: favorite=%d state=%s exclusion=%s", storedFavorite, state, exclusion)
+	}
+}
+
 func TestIngestScopeBatchMarksRepeatedPageShifted(t *testing.T) {
 	store := ingestTestStore(t)
 	if _, err := store.db.Exec(`INSERT INTO rules(account_id,scope,album_id) VALUES('account','library','')`); err != nil {
@@ -83,6 +137,9 @@ func TestIngestScopeBatchMarksRepeatedPageShifted(t *testing.T) {
 	}
 	e := &Engine{store: store, opts: Options{AccountID: "account"}}
 	asset := bridge.Asset{ID: "asset-1", Name: "one.jpg", MIME: "image/jpeg", Kind: "IMAGE", Size: 10}
+	if err := e.ingestPrewarm(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	tx, err := store.db.Begin()
 	if err != nil {
 		t.Fatal(err)

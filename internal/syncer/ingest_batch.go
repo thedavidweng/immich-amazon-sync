@@ -31,6 +31,13 @@ const (
 	ingestAssetsInsert = `INSERT INTO assets(account_id,id,metadata,state,exclusion,favorite)
 		SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),
 			json_extract(value,'$[3]'),json_extract(value,'$[4]') FROM json_each(?)`
+	ingestLoadedUpdate = `UPDATE assets SET metadata=json_extract(batch.value,'$[1]'),
+		favorite=json_extract(batch.value,'$[2]'),state=json_extract(batch.value,'$[3]'),
+		exclusion=json_extract(batch.value,'$[4]'),error_code=json_extract(batch.value,'$[5]'),
+		attempts=json_extract(batch.value,'$[6]'),next_at=json_extract(batch.value,'$[7]'),
+		prior_state=json_extract(batch.value,'$[8]')
+		FROM json_each(?) batch
+		WHERE assets.account_id=? AND assets.id=json_extract(batch.value,'$[0]')`
 	ingestRulesUpdate = `UPDATE rules SET cursor=?,expected=?,complete=?,name=?,
 		completed_at=CASE WHEN ? THEN ? ELSE completed_at END WHERE account_id=? AND scope=?`
 )
@@ -65,10 +72,11 @@ func ingestChunks[T any](ids []T, n int, fn func([]T) error) error {
 }
 
 func ingestTxStmt(ctx context.Context, tx *sql.Tx, e *Engine, query string) (*sql.Stmt, error) {
-	if cached, ok := e.store.prep.Load(query); ok {
-		return tx.StmtContext(ctx, cached.(*sql.Stmt)), nil
+	stmt, err := e.store.prepare(ctx, query)
+	if err != nil {
+		return nil, err
 	}
-	return tx.PrepareContext(ctx, query)
+	return tx.StmtContext(ctx, stmt), nil
 }
 
 func ingestQueryRows(ctx context.Context, tx *sql.Tx, e *Engine, query string, args ...any) (*sql.Rows, error) {
@@ -90,29 +98,56 @@ func ingestExec(ctx context.Context, tx *sql.Tx, e *Engine, query string, args .
 
 func (e *Engine) ingestPrewarm(ctx context.Context) error {
 	queries := []string{ingestAssetsSelect, ingestCompanionsSelect, ingestScopeSelect, ingestScopeUpsert,
-		ingestSeenSelect, ingestSeenInsert, ingestSignalUpsert, ingestPriorityUpdate, ingestAssetsInsert, ingestRulesUpdate}
+		ingestSeenSelect, ingestSeenInsert, ingestSignalUpsert, ingestPriorityUpdate, ingestAssetsInsert,
+		ingestLoadedUpdate, ingestRulesUpdate}
 	for _, query := range queries {
-		if _, ok := e.store.prep.Load(query); ok {
-			continue
-		}
-		stmt, err := e.store.db.PrepareContext(ctx, query)
-		if err != nil {
+		if _, err := e.store.prepare(ctx, query); err != nil {
 			return err
-		}
-		if actual, loaded := e.store.prep.LoadOrStore(query, stmt); loaded {
-			_ = stmt.Close()
-			_ = actual
 		}
 	}
 	return nil
 }
 
-func ingestIDJSON(ids []string) (string, error) {
-	data, err := json.Marshal(ids)
-	return string(data), err
+type ingestIDSet struct {
+	ids    []string
+	chunks []string
 }
 
-func ingestIDs(assets []bridge.Asset) []string {
+func ingestIDJSON(ids []string) string {
+	size := 2
+	for _, id := range ids {
+		size += len(id) + 3
+	}
+	payload := make([]byte, 1, size)
+	payload[0] = '['
+	for i, id := range ids {
+		if i > 0 {
+			payload = append(payload, ',')
+		}
+		payload = appendJSONString(payload, id)
+	}
+	return string(append(payload, ']'))
+}
+
+func newIngestIDSet(ids []string) ingestIDSet {
+	set := ingestIDSet{ids: ids}
+	for start := 0; start < len(ids); start += ingestChunk {
+		end := min(start+ingestChunk, len(ids))
+		set.chunks = append(set.chunks, ingestIDJSON(ids[start:end]))
+	}
+	return set
+}
+
+func (set ingestIDSet) each(fn func(string) error) error {
+	for _, chunk := range set.chunks {
+		if err := fn(chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ingestAssetIDs(assets []bridge.Asset) []string {
 	ids := make([]string, len(assets))
 	for i, a := range assets {
 		ids[i] = a.ID
@@ -120,57 +155,47 @@ func ingestIDs(assets []bridge.Asset) []string {
 	return ids
 }
 
-func (e *Engine) ingestLoadAssets(ctx context.Context, tx *sql.Tx, assets []bridge.Asset) (map[string]*ingestAssetRecord, error) {
-	loaded := make(map[string]*ingestAssetRecord, len(assets))
-	ids := ingestIDs(assets)
-	err := ingestChunks(ids, ingestChunk, func(chunk []string) error {
-		idJSON, err := ingestIDJSON(chunk)
-		if err != nil {
-			return err
-		}
+func (e *Engine) ingestLoadAssets(ctx context.Context, tx *sql.Tx, set ingestIDSet) (map[string]*ingestAssetRecord, error) {
+	loaded := make(map[string]*ingestAssetRecord, len(set.ids))
+	err := set.each(func(idJSON string) error {
 		rows, err := ingestQueryRows(ctx, tx, e, ingestAssetsSelect, e.opts.AccountID, idJSON)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var id string
 			r := &ingestAssetRecord{}
 			if err := rows.Scan(&id, &r.metadata, &r.md5, &r.sha1, &r.size, &r.state, &r.nodeID,
 				&r.prior, &r.code, &r.attempts, &r.nextAt, &r.stage, &r.exclusion, &r.favorite); err != nil {
+				rows.Close()
 				return err
 			}
 			loaded[id] = r
 		}
-		return rows.Err()
+		return errors.Join(rows.Err(), rows.Close())
 	})
 	return loaded, err
 }
 
-func (e *Engine) ingestLoadCompanions(ctx context.Context, tx *sql.Tx, assets []bridge.Asset) (map[string]bool, error) {
-	companions := make(map[string]bool, len(assets))
+func (e *Engine) ingestLoadCompanions(ctx context.Context, tx *sql.Tx, set ingestIDSet) (map[string]bool, error) {
 	if !e.pairsOn() {
-		return companions, nil
+		return nil, nil
 	}
-	ids := ingestIDs(assets)
-	err := ingestChunks(ids, ingestChunk, func(chunk []string) error {
-		idJSON, err := ingestIDJSON(chunk)
-		if err != nil {
-			return err
-		}
+	companions := make(map[string]bool, len(set.ids))
+	err := set.each(func(idJSON string) error {
 		rows, err := ingestQueryRows(ctx, tx, e, ingestCompanionsSelect, e.opts.AccountID, idJSON)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var id string
 			if err := rows.Scan(&id); err != nil {
+				rows.Close()
 				return err
 			}
 			companions[id] = true
 		}
-		return rows.Err()
+		return errors.Join(rows.Err(), rows.Close())
 	})
 	return companions, err
 }
@@ -194,59 +219,76 @@ func ingestFavorite(a bridge.Asset) int {
 	return 0
 }
 
-func (e *Engine) ingestDiscoverLoaded(ctx context.Context, tx *sql.Tx, a bridge.Asset, metadata string,
-	old *ingestAssetRecord, companion bool) error {
+type ingestAssetWrite struct {
+	id        string
+	metadata  string
+	favorite  int
+	state     string
+	exclusion string
+	code      string
+	attempts  int
+	nextAt    int64
+	prior     string
+}
+
+type ingestLoadedPlan struct {
+	write     ingestAssetWrite
+	hasWrite  bool
+	skipPair  bool
+	exclusion string
+	retire    bool
+}
+
+type ingestPairWork struct {
+	index     int
+	exclusion string
+	retire    bool
+}
+
+func (e *Engine) ingestPlanLoaded(a bridge.Asset, metadata string, old *ingestAssetRecord, companion bool) (ingestLoadedPlan, error) {
+	plan := ingestLoadedPlan{retire: e.opts.Deletions && a.ExcludedReason == "trashed"}
 	favorite := ingestFavorite(a)
-	retire := e.opts.Deletions && a.ExcludedReason == "trashed"
-	if old == nil {
-		exclusion := e.exclusion(a, companion)
-		target := "pending"
-		if exclusion != "" {
-			target = "skipped"
-		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO assets(account_id,id,metadata,state,exclusion,favorite) VALUES(?,?,?,?,?,?)",
-			e.opts.AccountID, a.ID, metadata, target, exclusion, favorite); err != nil {
-			return err
-		}
-		return e.discoverPair(ctx, tx, a, exclusion, retire)
-	}
+	state, prior := old.state, old.prior
+	transitioned := false
 	if e.opts.Deletions {
 		trashed := a.ExcludedReason == "trashed"
 		switch {
-		case trashed && old.nodeID != "" && (old.state == "confirmed" || old.state == "existing"):
-			if _, err := tx.ExecContext(ctx, `UPDATE assets SET prior_state=?,state='delete_pending',error_code='',
-				attempts=0,next_at=0 WHERE account_id=? AND id=?`, old.state, e.opts.AccountID, a.ID); err != nil {
-				return err
-			}
-			old.prior, old.state = old.state, "delete_pending"
-		case !trashed && old.state == "delete_pending":
-			if _, err := tx.ExecContext(ctx, `UPDATE assets SET state=?,prior_state='',error_code='',
-				attempts=0,next_at=0 WHERE account_id=? AND id=?`, old.prior, e.opts.AccountID, a.ID); err != nil {
-				return err
-			}
-			old.state = old.prior
+		case trashed && old.nodeID != "" && (state == "confirmed" || state == "existing"):
+			prior, state = state, "delete_pending"
+			transitioned = true
+		case !trashed && state == "delete_pending":
+			state, prior = prior, ""
+			transitioned = true
 		}
 	}
 	metadataSame := metadata == old.metadata
 	changed := old.md5 != "" && ((a.SHA1 != "" && old.sha1 != a.SHA1) ||
 		(a.Size >= 0 && a.Size != old.size))
 	if old.md5 != "" && a.SHA1 == "" && !metadataSame {
-		var prior bridge.Asset
-		if err := json.Unmarshal([]byte(old.metadata), &prior); err != nil {
-			return err
+		var priorAsset bridge.Asset
+		if err := json.Unmarshal([]byte(old.metadata), &priorAsset); err != nil {
+			return plan, err
 		}
-		changed = changed || !prior.FileModifiedAt.Equal(a.FileModifiedAt)
+		changed = changed || !priorAsset.FileModifiedAt.Equal(a.FileModifiedAt)
 	}
-	safeSkip := a.ExcludedReason != "" && old.state != "confirmed" && old.state != "existing" &&
-		old.state != "running" && old.state != "unconfirmed" && old.state != "delete_pending" && old.state != "deleted"
+	writeMetadata, writeFavorite, writeState, writeExclusion := old.metadata, old.favorite, state, old.exclusion
+	writeCode, writeAttempts, writeNextAt, writePrior := old.code, old.attempts, old.nextAt, prior
+	if transitioned {
+		writeCode, writeAttempts, writeNextAt = "", 0, 0
+	}
+	safeSkip := a.ExcludedReason != "" && state != "confirmed" && state != "existing" &&
+		state != "running" && state != "unconfirmed" && state != "delete_pending" && state != "deleted"
 	if changed && !safeSkip {
-		_, err := tx.ExecContext(ctx, "UPDATE assets SET error_code='source_changed' WHERE account_id=? AND id=?",
-			e.opts.AccountID, a.ID)
-		return err
+		writeCode = "source_changed"
+		plan.write = ingestAssetWrite{id: a.ID, metadata: writeMetadata, favorite: writeFavorite,
+			state: writeState, exclusion: writeExclusion, code: writeCode, attempts: writeAttempts,
+			nextAt: writeNextAt, prior: writePrior}
+		plan.hasWrite, plan.skipPair = true, true
+		return plan, nil
 	}
-	protected := old.state == "confirmed" || old.state == "existing" || old.state == "running" ||
-		old.state == "unconfirmed" || old.state == "delete_pending" || old.state == "deleted"
-	exclusion, target := "", old.state
+	protected := state == "confirmed" || state == "existing" || state == "running" ||
+		state == "unconfirmed" || state == "delete_pending" || state == "deleted"
+	exclusion, target := "", state
 	metadataChanged := false
 	if !protected {
 		exclusion = e.exclusion(a, companion)
@@ -256,11 +298,11 @@ func (e *Engine) ingestDiscoverLoaded(ctx context.Context, tx *sql.Tx, a bridge.
 			if old.stage == "" {
 				target = "skipped"
 			}
-		case old.state == "skipped" || metadataChanged:
+		case state == "skipped" || metadataChanged:
 			target = "pending"
 		}
 	}
-	reset := old.code == "source_changed" || (!protected && (exclusion != "" || old.state == "skipped" || metadataChanged))
+	reset := old.code == "source_changed" || (!protected && (exclusion != "" || state == "skipped" || metadataChanged))
 	code, attempts := old.code, old.attempts
 	if reset {
 		code, attempts = "", 0
@@ -269,41 +311,111 @@ func (e *Engine) ingestDiscoverLoaded(ctx context.Context, tx *sql.Tx, a bridge.
 	if reset {
 		nextAt = 0
 	}
-	if !metadataSame || favorite != old.favorite || target != old.state || exclusion != old.exclusion ||
-		code != old.code || attempts != old.attempts || nextAt != old.nextAt {
-		if _, err := tx.ExecContext(ctx, `UPDATE assets SET metadata=?,favorite=?,state=?,exclusion=?,error_code=?,attempts=?,
-			next_at=? WHERE account_id=? AND id=?`,
-			metadata, favorite, target, exclusion, code, attempts, nextAt, e.opts.AccountID, a.ID); err != nil {
-			return err
-		}
+	generalWrite := !metadataSame || favorite != old.favorite || target != state || exclusion != old.exclusion ||
+		code != old.code || attempts != old.attempts || nextAt != old.nextAt
+	if generalWrite {
+		writeMetadata, writeFavorite, writeState, writeExclusion = metadata, favorite, target, exclusion
+		writeCode, writeAttempts, writeNextAt = code, attempts, nextAt
 	}
-	return e.discoverPair(ctx, tx, a, exclusion, retire)
+	if transitioned || generalWrite {
+		plan.write = ingestAssetWrite{id: a.ID, metadata: writeMetadata, favorite: writeFavorite,
+			state: writeState, exclusion: writeExclusion, code: writeCode, attempts: writeAttempts,
+			nextAt: writeNextAt, prior: writePrior}
+		plan.hasWrite = true
+	}
+	plan.exclusion = exclusion
+	return plan, nil
 }
 
 type ingestNewAsset struct {
 	index     int
+	id        string
+	metadata  string
+	target    string
 	exclusion string
+	favorite  int
 }
 
-func (e *Engine) ingestInsertAssets(ctx context.Context, tx *sql.Tx, rows [][]any) error {
-	return ingestChunks(rows, ingestChunk, func(chunk [][]any) error {
-		data, err := json.Marshal(chunk)
-		if err != nil {
-			return err
+func (e *Engine) ingestInsertAssets(ctx context.Context, tx *sql.Tx, rows []ingestNewAsset) error {
+	return ingestChunks(rows, ingestChunk, func(chunk []ingestNewAsset) error {
+		size := 2
+		for _, row := range chunk {
+			size += len(row.id) + len(row.metadata) + len(row.target) + len(row.exclusion) + 32
 		}
-		return ingestExec(ctx, tx, e, ingestAssetsInsert, e.opts.AccountID, string(data))
+		payload := make([]byte, 1, size)
+		payload[0] = '['
+		for i, row := range chunk {
+			if i > 0 {
+				payload = append(payload, ',')
+			}
+			payload = append(payload, '[')
+			payload = appendJSONString(payload, row.id)
+			payload = append(payload, ',')
+			payload = appendJSONString(payload, row.metadata)
+			payload = append(payload, ',')
+			payload = appendJSONString(payload, row.target)
+			payload = append(payload, ',')
+			payload = appendJSONString(payload, row.exclusion)
+			payload = append(payload, ',')
+			payload = appendJSONInt(payload, int64(row.favorite))
+			payload = append(payload, ']')
+		}
+		payload = append(payload, ']')
+		return ingestExec(ctx, tx, e, ingestAssetsInsert, e.opts.AccountID, string(payload))
+	})
+}
+
+func (e *Engine) ingestUpdateLoaded(ctx context.Context, tx *sql.Tx, rows []ingestAssetWrite) error {
+	return ingestChunks(rows, ingestChunk, func(chunk []ingestAssetWrite) error {
+		size := 2
+		for _, row := range chunk {
+			size += len(row.id) + len(row.metadata) + len(row.state) + len(row.exclusion) +
+				len(row.code) + len(row.prior) + 48
+		}
+		payload := make([]byte, 1, size)
+		payload[0] = '['
+		for i, row := range chunk {
+			if i > 0 {
+				payload = append(payload, ',')
+			}
+			payload = append(payload, '[')
+			payload = appendJSONString(payload, row.id)
+			payload = append(payload, ',')
+			payload = appendJSONString(payload, row.metadata)
+			payload = append(payload, ',')
+			payload = appendJSONInt(payload, int64(row.favorite))
+			payload = append(payload, ',')
+			payload = appendJSONString(payload, row.state)
+			payload = append(payload, ',')
+			payload = appendJSONString(payload, row.exclusion)
+			payload = append(payload, ',')
+			payload = appendJSONString(payload, row.code)
+			payload = append(payload, ',')
+			payload = appendJSONInt(payload, int64(row.attempts))
+			payload = append(payload, ',')
+			payload = appendJSONInt(payload, row.nextAt)
+			payload = append(payload, ',')
+			payload = appendJSONString(payload, row.prior)
+			payload = append(payload, ']')
+		}
+		payload = append(payload, ']')
+		return ingestExec(ctx, tx, e, ingestLoadedUpdate, string(payload), e.opts.AccountID)
 	})
 }
 
 func (e *Engine) ingestBatch(ctx context.Context, tx *sql.Tx, assets []bridge.Asset) error {
+	return e.ingestBatchIDs(ctx, tx, assets, newIngestIDSet(ingestAssetIDs(assets)))
+}
+
+func (e *Engine) ingestBatchIDs(ctx context.Context, tx *sql.Tx, assets []bridge.Asset, set ingestIDSet) error {
 	if err := ingestValidate(assets); err != nil {
 		return err
 	}
-	loaded, err := e.ingestLoadAssets(ctx, tx, assets)
+	loaded, err := e.ingestLoadAssets(ctx, tx, set)
 	if err != nil {
 		return err
 	}
-	companions, err := e.ingestLoadCompanions(ctx, tx, assets)
+	companions, err := e.ingestLoadCompanions(ctx, tx, set)
 	if err != nil {
 		return err
 	}
@@ -315,7 +427,6 @@ func (e *Engine) ingestBatch(ctx context.Context, tx *sql.Tx, assets []bridge.As
 		}
 	}
 	metadata := make([]string, len(assets))
-	var rows [][]any
 	var newAssets []ingestNewAsset
 	for i, a := range assets {
 		encoded, err := json.Marshal(a)
@@ -331,10 +442,10 @@ func (e *Engine) ingestBatch(ctx context.Context, tx *sql.Tx, assets []bridge.As
 		if exclusion != "" {
 			target = "skipped"
 		}
-		rows = append(rows, []any{a.ID, metadata[i], target, exclusion, ingestFavorite(a)})
-		newAssets = append(newAssets, ingestNewAsset{index: i, exclusion: exclusion})
+		newAssets = append(newAssets, ingestNewAsset{index: i, id: a.ID, metadata: metadata[i],
+			target: target, exclusion: exclusion, favorite: ingestFavorite(a)})
 	}
-	if err := e.ingestInsertAssets(ctx, tx, rows); err != nil {
+	if err := e.ingestInsertAssets(ctx, tx, newAssets); err != nil {
 		return err
 	}
 	for _, item := range newAssets {
@@ -344,12 +455,29 @@ func (e *Engine) ingestBatch(ctx context.Context, tx *sql.Tx, assets []bridge.As
 			return err
 		}
 	}
+	var updates []ingestAssetWrite
+	var pairWork []ingestPairWork
 	for i, a := range assets {
 		old := loaded[a.ID]
 		if old == nil {
 			continue
 		}
-		if err := e.ingestDiscoverLoaded(ctx, tx, a, metadata[i], old, companions[a.ID]); err != nil {
+		plan, err := e.ingestPlanLoaded(a, metadata[i], old, companions[a.ID])
+		if err != nil {
+			return err
+		}
+		if plan.hasWrite {
+			updates = append(updates, plan.write)
+		}
+		if e.pairsOn() && !plan.skipPair {
+			pairWork = append(pairWork, ingestPairWork{index: i, exclusion: plan.exclusion, retire: plan.retire})
+		}
+	}
+	if err := e.ingestUpdateLoaded(ctx, tx, updates); err != nil {
+		return err
+	}
+	for _, item := range pairWork {
+		if err := e.discoverPair(ctx, tx, assets[item.index], item.exclusion, item.retire); err != nil {
 			return err
 		}
 	}
@@ -358,21 +486,21 @@ func (e *Engine) ingestBatch(ctx context.Context, tx *sql.Tx, assets []bridge.As
 
 func (e *Engine) ingestScopeBatch(ctx context.Context, tx *sql.Tx, scope string, generation int,
 	assets []bridge.Asset) (bool, error) {
+	return e.ingestScopeBatchIDs(ctx, tx, scope, generation, newIngestIDSet(ingestAssetIDs(assets)))
+}
+
+func (e *Engine) ingestScopeBatchIDs(ctx context.Context, tx *sql.Tx, scope string, generation int,
+	set ingestIDSet) (bool, error) {
 	shifted := false
-	ids := ingestIDs(assets)
-	seenIDs := make(map[string]bool, len(ids))
-	for _, id := range ids {
+	seenIDs := make(map[string]bool, len(set.ids))
+	for _, id := range set.ids {
 		if seenIDs[id] {
 			shifted = true
 		}
 		seenIDs[id] = true
 	}
-	existing := make(map[string]int, len(ids))
-	if err := ingestChunks(ids, ingestChunk, func(chunk []string) error {
-		idJSON, err := ingestIDJSON(chunk)
-		if err != nil {
-			return err
-		}
+	existing := make(map[string]int, len(set.ids))
+	if err := set.each(func(idJSON string) error {
 		rows, err := ingestQueryRows(ctx, tx, e, ingestScopeSelect, e.opts.AccountID, scope, idJSON)
 		if err != nil {
 			return err
@@ -391,17 +519,13 @@ func (e *Engine) ingestScopeBatch(ctx context.Context, tx *sql.Tx, scope string,
 	}); err != nil {
 		return false, err
 	}
-	write := make([]string, 0, len(ids))
-	for _, id := range ids {
+	write := make([]string, 0, len(set.ids))
+	for _, id := range set.ids {
 		if existing[id] != generation {
 			write = append(write, id)
 		}
 	}
-	if err := ingestChunks(write, ingestChunk, func(chunk []string) error {
-		idJSON, err := ingestIDJSON(chunk)
-		if err != nil {
-			return err
-		}
+	if err := newIngestIDSet(write).each(func(idJSON string) error {
 		return ingestExec(ctx, tx, e, ingestScopeUpsert,
 			e.opts.AccountID, scope, generation, idJSON)
 	}); err != nil {
@@ -410,25 +534,15 @@ func (e *Engine) ingestScopeBatch(ctx context.Context, tx *sql.Tx, scope string,
 	return shifted, nil
 }
 
-func (e *Engine) ingestPriorityBatch(ctx context.Context, tx *sql.Tx, assets []bridge.Asset, priority int) error {
-	ids := ingestIDs(assets)
-	return ingestChunks(ids, ingestChunk, func(chunk []string) error {
-		idJSON, err := ingestIDJSON(chunk)
-		if err != nil {
-			return err
-		}
+func (e *Engine) ingestPriorityBatchIDs(ctx context.Context, tx *sql.Tx, set ingestIDSet, priority int) error {
+	return set.each(func(idJSON string) error {
 		return ingestExec(ctx, tx, e, ingestPriorityUpdate, priority, e.opts.AccountID, priority, idJSON)
 	})
 }
 
-func (e *Engine) ingestLoadIncrementalSeen(ctx context.Context, tx *sql.Tx, assets []bridge.Asset) (map[string]bool, error) {
-	seen := make(map[string]bool, len(assets))
-	ids := ingestIDs(assets)
-	err := ingestChunks(ids, ingestChunk, func(chunk []string) error {
-		idJSON, err := ingestIDJSON(chunk)
-		if err != nil {
-			return err
-		}
+func (e *Engine) ingestLoadIncrementalSeenIDs(ctx context.Context, tx *sql.Tx, set ingestIDSet) (map[string]bool, error) {
+	seen := make(map[string]bool, len(set.ids))
+	err := set.each(func(idJSON string) error {
 		rows, err := ingestQueryRows(ctx, tx, e, ingestSeenSelect, e.opts.AccountID, idJSON)
 		if err != nil {
 			return err
@@ -446,17 +560,13 @@ func (e *Engine) ingestLoadIncrementalSeen(ctx context.Context, tx *sql.Tx, asse
 	return seen, err
 }
 
-func (e *Engine) ingestInsertIncrementalSeen(ctx context.Context, tx *sql.Tx, ids []string) error {
-	return ingestChunks(ids, ingestChunk, func(chunk []string) error {
-		idJSON, err := ingestIDJSON(chunk)
-		if err != nil {
-			return err
-		}
+func (e *Engine) ingestInsertIncrementalSeenIDs(ctx context.Context, tx *sql.Tx, set ingestIDSet) error {
+	return set.each(func(idJSON string) error {
 		return ingestExec(ctx, tx, e, ingestSeenInsert, e.opts.AccountID, idJSON)
 	})
 }
 
-func (e *Engine) ingestSignalBatch(ctx context.Context, tx *sql.Tx, assets []bridge.Asset) error {
+func (e *Engine) ingestSignalBatchIDs(ctx context.Context, tx *sql.Tx, set ingestIDSet) error {
 	var generation int
 	err := tx.QueryRowContext(ctx, `SELECT generation FROM rules
 		WHERE account_id=? AND scope='library' AND active=1`, e.opts.AccountID).Scan(&generation)
@@ -466,12 +576,7 @@ func (e *Engine) ingestSignalBatch(ctx context.Context, tx *sql.Tx, assets []bri
 	if err != nil {
 		return err
 	}
-	ids := ingestIDs(assets)
-	return ingestChunks(ids, ingestChunk, func(chunk []string) error {
-		idJSON, err := ingestIDJSON(chunk)
-		if err != nil {
-			return err
-		}
+	return set.each(func(idJSON string) error {
 		return ingestExec(ctx, tx, e, ingestSignalUpsert,
 			e.opts.AccountID, "library", generation, idJSON)
 	})

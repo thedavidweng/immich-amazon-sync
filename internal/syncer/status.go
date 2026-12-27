@@ -81,7 +81,7 @@ type Status struct {
 func (e *Engine) summary(ctx context.Context) (Status, error) {
 	st := Status{Errors: map[string]int{}, Exclusions: map[string]int{}, BytesPerSecond: e.opts.BytesPerSecond,
 		MaxAttempts: e.opts.MaxAttempts, RetryMaxDelayMS: e.opts.RetryMaxDelay.Milliseconds()}
-	core, err := statusQueryCore(ctx, e.store.db, e.opts.AccountID)
+	core, err := statusQueryCore(ctx, e.store, e.opts.AccountID)
 	if err != nil {
 		return st, err
 	}
@@ -93,14 +93,14 @@ func (e *Engine) summary(ctx context.Context) (Status, error) {
 		return st, err
 	}
 	st.Usage = usage
-	assets, err := statusQueryAssets(ctx, e.store.db, e.opts.AccountID)
+	assets, err := statusQueryAssets(ctx, e.store, e.opts.AccountID)
 	if err != nil {
 		return st, err
 	}
 	statusApplyAssets(&st, assets)
 	st.FavoritesMode = e.favoriteMode()
 	st.FavoritesAuthority = e.favoriteAuthority()
-	err = statusQueryFavorites(ctx, e.store.db, e.opts.AccountID,
+	err = statusQueryFavorites(ctx, e.store, e.opts.AccountID,
 		&st.FavoritesDesired, &st.FavoritesObserved, &st.FavoritesPending, &st.FavoritesApplied,
 		&st.FavoritesPreserved, &st.FavoritesFailed, &st.FavoritesUncertain, &st.FavoritesUnknown,
 		&st.FavoritesConflict)
@@ -120,7 +120,7 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	st.Direct = e.store.directCounters(e.opts.AccountID)
 	st.LivePhotoMode = string(e.opts.LivePhotoMode)
 	st.AlbumSyncMode = string(e.opts.AlbumSyncMode)
-	values, err := statusQueryCounts(ctx, e.store.db, e)
+	values, err := statusQueryCounts(ctx, e.store, e)
 	if err != nil {
 		return st, err
 	}
@@ -143,7 +143,7 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	st.AssociationsFailed = counts.AssocFailed
 	st.AlbumsActive = counts.AlbumsActive
 	st.AlbumsInaccessible = counts.AlbumsInaccessible
-	codes, err := statusQueryErrorCodes(ctx, e.store.db, e)
+	codes, err := statusQueryErrorCodes(ctx, e.store, e)
 	if err != nil {
 		return st, err
 	}
@@ -155,7 +155,7 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 	window := e.currentWindow()
 	windowOpen := window == nil || window.Open(now)
 	eligible := counts.EligibleRules > 0
-	uploadDue, reconcileDue, otherDue, err := statusQueryDue(ctx, e.store.db, e, videoHold, nowMillis, eligible)
+	uploadDue, reconcileDue, otherDue, err := statusQueryDue(ctx, e.store, e, videoHold, nowMillis, eligible)
 	if err != nil {
 		return st, err
 	}
@@ -167,7 +167,7 @@ func (e *Engine) Status(ctx context.Context) (Status, error) {
 		st.Deferred += uploadDue
 	}
 	st.WorkRemaining = due > 0 && !st.Paused
-	next, err := statusQueryNextAttempt(ctx, e.store.db, e, videoHold, nowMillis, eligible)
+	next, err := statusQueryNextAttempt(ctx, e.store, e, videoHold, nowMillis, eligible)
 	if err != nil {
 		return st, err
 	}

@@ -48,19 +48,20 @@ func (e *Engine) scanPage(ctx context.Context) (bool, error) {
 	if err := e.ingestPrewarm(ctx); err != nil {
 		return false, err
 	}
+	assetIDs := newIngestIDSet(ingestAssetIDs(p.Assets))
 	tx, err := e.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err = e.ingestBatch(ctx, tx, p.Assets); err != nil {
+	if err = e.ingestBatchIDs(ctx, tx, p.Assets, assetIDs); err != nil {
 		_ = tx.Rollback()
 		if errorCode(err) == bridge.Protocol {
 			return false, e.scanError(ctx, r, errors.New(bridge.Protocol))
 		}
 		return false, err
 	}
-	shifted, err := e.ingestScopeBatch(ctx, tx, r.scope, r.generation, p.Assets)
+	shifted, err := e.ingestScopeBatchIDs(ctx, tx, r.scope, r.generation, assetIDs)
 	if err != nil {
 		return false, err
 	}

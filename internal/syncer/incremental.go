@@ -95,18 +95,19 @@ func (e *Engine) incrementalPage(ctx context.Context) (result error) {
 	if err := e.ingestPrewarm(ctx); err != nil {
 		return errors.New("storage_unavailable")
 	}
+	assetIDs := newIngestIDSet(ingestAssetIDs(p.Assets))
 	tx, err := e.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := e.ingestBatch(ctx, tx, p.Assets); err != nil {
+	if err := e.ingestBatchIDs(ctx, tx, p.Assets, assetIDs); err != nil {
 		if errorCode(err) == bridge.Protocol {
 			return errors.New(bridge.Protocol)
 		}
 		return errors.New("storage_unavailable")
 	}
-	priorSeen, err := e.ingestLoadIncrementalSeen(ctx, tx, p.Assets)
+	priorSeen, err := e.ingestLoadIncrementalSeenIDs(ctx, tx, assetIDs)
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
@@ -129,13 +130,13 @@ func (e *Engine) incrementalPage(ctx context.Context) (result error) {
 			return errors.New("storage_unavailable")
 		}
 	}
-	if err := e.ingestInsertIncrementalSeen(ctx, tx, newIDs); err != nil {
+	if err := e.ingestInsertIncrementalSeenIDs(ctx, tx, newIngestIDSet(newIDs)); err != nil {
 		return errors.New("storage_unavailable")
 	}
-	if err := e.ingestSignalBatch(ctx, tx, p.Assets); err != nil {
+	if err := e.ingestSignalBatchIDs(ctx, tx, assetIDs); err != nil {
 		return errors.New("storage_unavailable")
 	}
-	if err := e.ingestPriorityBatch(ctx, tx, p.Assets, 5); err != nil {
+	if err := e.ingestPriorityBatchIDs(ctx, tx, assetIDs, 5); err != nil {
 		return errors.New("storage_unavailable")
 	}
 	if p.Next != "" {

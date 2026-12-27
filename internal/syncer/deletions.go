@@ -2,7 +2,6 @@ package syncer
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"time"
@@ -66,6 +65,22 @@ func (e *Engine) PlanDeletions(ctx context.Context) (DeletionPlan, error) {
 	return plan, nil
 }
 
+type deletionItem struct {
+	id       string
+	metadata string
+	md5      string
+	size     int64
+	nodeID   string
+	attempts int
+	prior    string
+}
+
+type deletionOutcome struct {
+	item  deletionItem
+	write bool
+	err   error
+}
+
 // sweepDeletions moves verified source-trashed assets to the Amazon trash. The
 // whole pass is refused when it exceeds the hard limits. Each row is trashed
 // only after the remote node is re-read and matched against the durable
@@ -92,14 +107,20 @@ func (e *Engine) sweepDeletions(ctx context.Context) error {
 		}
 		return errors.New("deletion_guard")
 	}
-	// Independent assets trash concurrently; the first failure in plan order
-	// is returned and every row keeps its own retry state.
-	errs := reconcileParallel(ctx, plan.Assets, reconcileWorkers, func(ctx context.Context, id string) error {
-		return e.trashAsset(ctx, id)
-	})
-	for _, err := range errs {
-		if err != nil {
-			return err
+	due, err := e.deletionContents(ctx)
+	if err != nil {
+		return errors.New("storage_unavailable")
+	}
+	outcomes := reconcileParallelOutcomes(ctx, due, reconcileWorkers,
+		func(ctx context.Context, item deletionItem) deletionOutcome {
+			return e.reconcileDeletionRemote(ctx, item)
+		})
+	if err := e.writeDeletionOutcomes(context.WithoutCancel(ctx), outcomes); err != nil {
+		return err
+	}
+	for _, out := range outcomes {
+		if out.err != nil {
+			return errors.New(errorCode(out.err))
 		}
 	}
 	return nil
@@ -117,42 +138,97 @@ func (e *Engine) withdrawDeletions(ctx context.Context) error {
 	return nil
 }
 
-func (e *Engine) trashAsset(ctx context.Context, id string) error {
-	var metadata, md5, node string
-	var size int64
-	var attempts int
-	err := e.store.db.QueryRowContext(ctx, `SELECT metadata,md5,size,node_id,attempts FROM assets
-		WHERE account_id=? AND id=? AND state='delete_pending' AND next_at<=?`,
-		e.opts.AccountID, id, e.opts.Now().UnixMilli()).Scan(&metadata, &md5, &size, &node, &attempts)
-	if errors.Is(err, sql.ErrNoRows) {
+func (e *Engine) deletionContents(ctx context.Context) ([]deletionItem, error) {
+	rows, err := e.store.db.QueryContext(ctx, `SELECT id,metadata,md5,size,node_id,attempts,prior_state FROM assets
+		WHERE account_id=? AND state='delete_pending' AND next_at<=? ORDER BY id`,
+		e.opts.AccountID, e.opts.Now().UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	var due []deletionItem
+	for rows.Next() {
+		var item deletionItem
+		if err = rows.Scan(&item.id, &item.metadata, &item.md5, &item.size, &item.nodeID,
+			&item.attempts, &item.prior); err != nil {
+			break
+		}
+		due = append(due, item)
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return due, nil
+}
+
+func (e *Engine) reconcileDeletionRemote(ctx context.Context, item deletionItem) deletionOutcome {
+	out := deletionOutcome{item: item}
+	var asset bridge.Asset
+	if err := json.Unmarshal([]byte(item.metadata), &asset); err != nil {
+		out.err = errors.New("storage_unavailable")
+		return out
+	}
+	out.write = true
+	content := bridge.Content{
+		Name: asset.Name, MIME: asset.MIME, Size: item.size, MD5: item.md5, TakenAt: asset.TakenAt,
+		ParentID: e.opts.ParentID,
+	}
+	out.err = e.target.Trash(ctx, content, item.nodeID)
+	return out
+}
+
+func (e *Engine) writeDeletionOutcomes(ctx context.Context, outcomes []deletionOutcome) error {
+	now := e.opts.Now()
+	payload := make([]byte, 1, len(outcomes)*96+2)
+	payload[0] = '['
+	count := 0
+	for _, out := range outcomes {
+		if !out.write {
+			continue
+		}
+		state, prior, code := "deleted", "", ""
+		attempts, next := 0, int64(0)
+		if out.err != nil {
+			state, prior, code = "delete_pending", out.item.prior, errorCode(out.err)
+			attempts = out.item.attempts + 1
+			next = now.Add(e.retryDelay(attempts, out.err)).UnixMilli()
+		}
+		if count > 0 {
+			payload = append(payload, ',')
+		}
+		count++
+		payload = append(payload, '[')
+		payload = appendJSONString(payload, out.item.id)
+		payload = append(payload, ',')
+		payload = appendJSONString(payload, state)
+		payload = append(payload, ',')
+		payload = appendJSONString(payload, prior)
+		payload = append(payload, ',')
+		payload = appendJSONString(payload, code)
+		payload = append(payload, ',')
+		payload = appendJSONInt(payload, int64(attempts))
+		payload = append(payload, ',')
+		payload = appendJSONInt(payload, next)
+		payload = append(payload, ']')
+	}
+	payload = append(payload, ']')
+	if count == 0 {
 		return nil
 	}
+	tx, err := e.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errors.New("storage_unavailable")
 	}
-	var asset bridge.Asset
-	if err := json.Unmarshal([]byte(metadata), &asset); err != nil {
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.ExecContext(ctx, `UPDATE assets SET state=json_extract(batch.value,'$[1]'),
+		prior_state=json_extract(batch.value,'$[2]'),error_code=json_extract(batch.value,'$[3]'),
+		attempts=json_extract(batch.value,'$[4]'),next_at=json_extract(batch.value,'$[5]')
+		FROM json_each(?) batch
+		WHERE assets.account_id=? AND assets.id=json_extract(batch.value,'$[0]') AND assets.state='delete_pending'`,
+		string(payload), e.opts.AccountID); err != nil {
 		return errors.New("storage_unavailable")
 	}
-	content := bridge.Content{
-		Name: asset.Name, MIME: asset.MIME, Size: size, MD5: md5, TakenAt: asset.TakenAt,
-		ParentID: e.opts.ParentID,
-	}
-	err = e.target.Trash(ctx, content, node)
-	if err == nil {
-		_, dbErr := e.store.db.ExecContext(ctx, `UPDATE assets SET state='deleted',prior_state='',
-			error_code='',attempts=0,next_at=0 WHERE account_id=? AND id=?`, e.opts.AccountID, id)
-		if dbErr != nil {
-			return errors.New("storage_unavailable")
-		}
-		return nil
-	}
-	code := errorCode(err)
-	attempts++
-	next := e.opts.Now().Add(e.retryDelay(attempts, err)).UnixMilli()
-	if _, dbErr := e.store.db.ExecContext(ctx, `UPDATE assets SET error_code=?,attempts=?,next_at=?
-		WHERE account_id=? AND id=?`, code, attempts, next, e.opts.AccountID, id); dbErr != nil {
+	if err = tx.Commit(); err != nil {
 		return errors.New("storage_unavailable")
 	}
-	return errors.New(code)
+	return nil
 }

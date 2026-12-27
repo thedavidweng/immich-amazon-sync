@@ -119,14 +119,6 @@ func (e *Engine) resolveHint(ctx context.Context, id string, priority, version i
 			matches = append(matches, found{scope, a})
 		}
 	}
-	if err := e.ingestPrewarm(ctx); err != nil {
-		return errors.New("storage_unavailable")
-	}
-	tx, err := e.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.New("storage_unavailable")
-	}
-	defer func() { _ = tx.Rollback() }()
 	unique := make([]bridge.Asset, 0, len(matches))
 	seenAssets := make(map[string]bool, len(matches))
 	for _, f := range matches {
@@ -135,7 +127,16 @@ func (e *Engine) resolveHint(ctx context.Context, id string, priority, version i
 			unique = append(unique, f.asset)
 		}
 	}
-	if err = e.ingestBatch(ctx, tx, unique); err != nil {
+	assetIDs := newIngestIDSet(ingestAssetIDs(unique))
+	if err := e.ingestPrewarm(ctx); err != nil {
+		return errors.New("storage_unavailable")
+	}
+	tx, err := e.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.New("storage_unavailable")
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err = e.ingestBatchIDs(ctx, tx, unique, assetIDs); err != nil {
 		if errorCode(err) == bridge.Protocol {
 			return errors.New(bridge.Protocol)
 		}
@@ -150,7 +151,7 @@ func (e *Engine) resolveHint(ctx context.Context, id string, priority, version i
 			return errors.New("storage_unavailable")
 		}
 	}
-	if err = e.ingestPriorityBatch(ctx, tx, unique, priority); err != nil {
+	if err = e.ingestPriorityBatchIDs(ctx, tx, assetIDs, priority); err != nil {
 		return errors.New("storage_unavailable")
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM hints WHERE account_id=? AND asset_id=? AND version=?",

@@ -147,6 +147,21 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
+func (s *Store) prepare(ctx context.Context, query string) (*sql.Stmt, error) {
+	if cached, ok := s.prep.Load(query); ok {
+		return cached.(*sql.Stmt), nil
+	}
+	stmt, err := s.db.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if actual, loaded := s.prep.LoadOrStore(query, stmt); loaded {
+		_ = stmt.Close()
+		return actual.(*sql.Stmt), nil
+	}
+	return stmt, nil
+}
+
 func (s *Store) migrate() error {
 	var version int
 	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -476,8 +491,13 @@ func (s *Store) migrateP9() error {
 
 func (s *Store) Close() error {
 	var err error
+	s.prep.Range(func(key, value any) bool {
+		s.prep.Delete(key)
+		err = errors.Join(err, value.(*sql.Stmt).Close())
+		return true
+	})
 	if s.db != nil {
-		err = s.db.Close()
+		err = errors.Join(err, s.db.Close())
 	}
 	if s.lock != nil {
 		err = errors.Join(err, s.lock.Close())

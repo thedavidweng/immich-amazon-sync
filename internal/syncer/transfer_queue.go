@@ -42,18 +42,7 @@ func xferSelectQueries(e *Engine) (normal, staged, unstaged string) {
 }
 
 func xferPrepare(ctx context.Context, e *Engine, query string) (*sql.Stmt, error) {
-	if cached, ok := e.store.prep.Load(query); ok {
-		return cached.(*sql.Stmt), nil
-	}
-	stmt, err := e.store.db.PrepareContext(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	if actual, loaded := e.store.prep.LoadOrStore(query, stmt); loaded {
-		_ = stmt.Close()
-		return actual.(*sql.Stmt), nil
-	}
-	return stmt, nil
+	return e.store.prepare(ctx, query)
 }
 
 func xferSelectArgs(e *Engine, now time.Time) []any {

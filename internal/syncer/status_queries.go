@@ -5,37 +5,18 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
-	"sync"
 )
 
-// statusStmtCache reuses prepared statements per database handle. Status
-// queries are large and run on every report, dashboard view and scrape, so
-// parsing and planning them once per store instead of once per call removes
-// the dominant fixed cost of a status read. Entries are never invalidated:
-// a store is closed only when the process or test end of life makes its
-// cached statements unreachable.
-var statusStmtCache sync.Map
-
-func statusStmt(db *sql.DB, query string) (*sql.Stmt, error) {
-	queries, _ := statusStmtCache.LoadOrStore(db, &sync.Map{})
-	byQuery := queries.(*sync.Map)
-	if stmt, ok := byQuery.Load(query); ok {
-		return stmt.(*sql.Stmt), nil
-	}
-	stmt, err := db.Prepare(query)
+func statusStmt(ctx context.Context, store *Store, query string) (*sql.Stmt, error) {
+	stmt, err := store.prepare(ctx, query)
 	if err != nil {
 		return nil, errors.New("storage_unavailable")
 	}
-	cached, loaded := byQuery.LoadOrStore(query, stmt)
-	if loaded {
-		// A concurrent first read won the race; the loser must not leak.
-		_ = stmt.Close()
-	}
-	return cached.(*sql.Stmt), nil
+	return stmt, nil
 }
 
-func statusQueryRow(ctx context.Context, db *sql.DB, query string, args []any, dest ...any) error {
-	stmt, err := statusStmt(db, query)
+func statusQueryRow(ctx context.Context, store *Store, query string, args []any, dest ...any) error {
+	stmt, err := statusStmt(ctx, store, query)
 	if err != nil {
 		return err
 	}
@@ -45,8 +26,8 @@ func statusQueryRow(ctx context.Context, db *sql.DB, query string, args []any, d
 	return nil
 }
 
-func statusQueryRows(ctx context.Context, db *sql.DB, query string, args ...any) (*sql.Rows, error) {
-	stmt, err := statusStmt(db, query)
+func statusQueryRows(ctx context.Context, store *Store, query string, args ...any) (*sql.Rows, error) {
+	stmt, err := statusStmt(ctx, store, query)
 	if err != nil {
 		return nil, err
 	}
@@ -57,9 +38,7 @@ func statusQueryRows(ctx context.Context, db *sql.DB, query string, args ...any)
 	return rows, nil
 }
 
-// statusCoreRow is the single-row invariant part of an account status: the
-// account row itself plus the at-most-one-row usage, workflow and incremental
-// tables, read as scalar subqueries in one round trip.
+// statusCoreRow is the single-row invariant part of an account status.
 type statusCoreRow struct {
 	PauseReason  string
 	LastSuccess  sql.NullString
@@ -75,25 +54,22 @@ type statusCoreRow struct {
 	Watermark    string
 }
 
-func statusQueryCore(ctx context.Context, db *sql.DB, account string) (statusCoreRow, error) {
+func statusQueryCore(ctx context.Context, store *Store, account string) (statusCoreRow, error) {
 	row := statusCoreRow{}
 	var pause, accountCode, workflow, workflowCode, watermark sql.NullString
 	var observed, calculated, categories, usageCode sql.NullString
 	var hold, incremental sql.NullBool
-	err := statusQueryRow(ctx, db, `SELECT
-		(SELECT pause_reason FROM accounts WHERE id=?),
-		(SELECT last_success FROM accounts WHERE id=?),
-		(SELECT error_code FROM accounts WHERE id=?),
-		(SELECT observed_at FROM usage WHERE account_id=?),
-		(SELECT last_calculated FROM usage WHERE account_id=?),
-		(SELECT categories FROM usage WHERE account_id=?),
-		(SELECT error_code FROM usage WHERE account_id=?),
-		(SELECT hold FROM usage WHERE account_id=?),
-		(SELECT state FROM workflows WHERE account_id=?),
-		(SELECT error_code FROM workflows WHERE account_id=?),
-		(SELECT active FROM incremental WHERE account_id=?),
-		(SELECT watermark FROM incremental WHERE account_id=?)`,
-		[]any{account, account, account, account, account, account, account, account, account, account, account, account},
+	err := statusQueryRow(ctx, store, `SELECT
+		a.pause_reason,a.last_success,a.error_code,
+		u.observed_at,u.last_calculated,u.categories,u.error_code,u.hold,
+		w.state,w.error_code,
+		i.active,i.watermark
+		FROM (SELECT ? AS id) wanted
+		LEFT JOIN accounts a ON a.id=wanted.id
+		LEFT JOIN usage u ON u.account_id=wanted.id
+		LEFT JOIN workflows w ON w.account_id=wanted.id
+		LEFT JOIN incremental i ON i.account_id=wanted.id`,
+		[]any{account},
 		&pause, &row.LastSuccess, &accountCode, &observed, &calculated, &categories, &usageCode,
 		&hold, &workflow, &workflowCode, &incremental, &watermark)
 	if err != nil {
@@ -125,8 +101,8 @@ type statusAssetRow struct {
 	Count     int
 }
 
-func statusQueryAssets(ctx context.Context, db *sql.DB, account string) ([]statusAssetRow, error) {
-	rows, err := statusQueryRows(ctx, db, `SELECT state,error_code,'' AS exclusion,count(*) FROM assets
+func statusQueryAssets(ctx context.Context, store *Store, account string) ([]statusAssetRow, error) {
+	rows, err := statusQueryRows(ctx, store, `SELECT state,error_code,'' AS exclusion,count(*) FROM assets
 		WHERE account_id=? GROUP BY state,error_code
 		UNION ALL
 		SELECT 'skipped','',exclusion,count(*) FROM assets
@@ -148,8 +124,8 @@ func statusQueryAssets(ctx context.Context, db *sql.DB, account string) ([]statu
 	return out, nil
 }
 
-func statusQueryFavorites(ctx context.Context, db *sql.DB, account string, dest ...any) error {
-	return statusQueryRow(ctx, db, `SELECT
+func statusQueryFavorites(ctx context.Context, store *Store, account string, dest ...any) error {
+	return statusQueryRow(ctx, store, `SELECT
 		coalesce(sum(desired=1),0),
 		coalesce(sum(observed=1),0),
 		coalesce(sum(state='pending' AND `+favoriteEligibleSQL+`),0),
@@ -162,56 +138,64 @@ func statusQueryFavorites(ctx context.Context, db *sql.DB, account string, dest 
 		FROM favorites WHERE account_id=?`, []any{account}, dest...)
 }
 
-// statusQueryCounts reads every independent scalar count in one round trip.
-// Disabled optional features contribute no SQL at all, so their tables are
-// never scanned for accounts that do not use them.
-func statusQueryCounts(ctx context.Context, db *sql.DB, e *Engine) ([]int, error) {
-	columns := []string{
-		`(SELECT count(*) FROM rules WHERE account_id=? AND active=1 AND complete=0)`,
-		`(SELECT count(*) FROM hints WHERE account_id=?)`,
-		`(SELECT coalesce(sum(error_code!=''),0) FROM hints WHERE account_id=?)`,
+// statusQueryCounts reads independent counts in one round trip. Disabled
+// optional features contribute no SQL at all.
+func statusQueryCounts(ctx context.Context, store *Store, e *Engine) ([]int, error) {
+	account := e.opts.AccountID
+	ruleColumns := []string{
+		`coalesce(sum(r.active=1 AND r.complete=0),0) AS scanning`,
+		`coalesce(sum(r.active=1 AND r.error_code=''),0) AS eligible_rules`,
 	}
-	args := []any{e.opts.AccountID, e.opts.AccountID, e.opts.AccountID}
+	joinAlbums := ""
+	if e.mirrorsAlbums() {
+		joinAlbums = ` LEFT JOIN albums a ON r.account_id=a.account_id AND r.scope=a.scope`
+		ruleColumns = append(ruleColumns,
+			`coalesce(sum(r.active=1 AND r.album_id!='' AND (a.target_id IS NULL OR a.target_id='' OR
+				a.complete_generation!=r.generation OR a.applied_name!=r.name)),0) AS albums_pending`,
+			`coalesce(sum(r.active=1 AND r.album_id!='' AND a.state IN ('creating','unconfirmed')),0) AS albums_unconfirmed`,
+			`coalesce(sum(r.active=1 AND r.album_id!='' AND a.error_code!=''),0) AS albums_failed`,
+			`coalesce(sum(r.active=1 AND r.album_id!=''),0) AS albums_active`,
+			`coalesce(sum(r.album_id!='' AND r.discovered=0),0) AS albums_inaccessible`)
+	}
+	ctes := []string{
+		`rule_counts AS (SELECT ` + strings.Join(ruleColumns, ",") + ` FROM rules r` + joinAlbums + ` WHERE r.account_id=?)`,
+		`hint_counts AS (SELECT count(*) AS events_pending,coalesce(sum(error_code!=''),0) AS events_failed
+			FROM hints WHERE account_id=?)`,
+	}
+	args := []any{account, account}
+	columns := []string{"rule_counts.scanning", "hint_counts.events_pending", "hint_counts.events_failed"}
+	tables := []string{"rule_counts", "hint_counts"}
 	if e.pairsOn() {
-		columns = append(columns,
-			`(SELECT coalesce(sum(state='complete'),0) FROM live_pairs WHERE account_id=?)`,
-			`(SELECT coalesce(sum(state='incomplete'),0) FROM live_pairs WHERE account_id=?)`)
-		args = append(args, e.opts.AccountID, e.opts.AccountID)
+		ctes = append(ctes, `pair_counts AS (SELECT coalesce(sum(state='complete'),0) AS pairs_complete,
+			coalesce(sum(state='incomplete'),0) AS pairs_incomplete FROM live_pairs WHERE account_id=?)`)
+		args = append(args, account)
+		columns = append(columns, "pair_counts.pairs_complete", "pair_counts.pairs_incomplete")
+		tables = append(tables, "pair_counts")
 	}
 	if e.mirrorsAlbums() {
+		ctes = append(ctes, `member_counts AS (SELECT
+			coalesce(sum(m.state NOT IN ('present','absent')),0) AS assoc_pending,
+			coalesce(sum(m.state IN ('unconfirmed_add','unconfirmed_remove')),0) AS assoc_unconfirmed,
+			coalesce(sum(m.error_code!=''),0) AS assoc_failed
+			FROM memberships m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
+			WHERE m.account_id=? AND r.active=1)`)
+		args = append(args, account)
 		columns = append(columns,
-			`(SELECT coalesce(sum(a.target_id IS NULL OR a.target_id='' OR a.complete_generation!=r.generation OR a.applied_name!=r.name),0)
-				FROM rules r LEFT JOIN albums a ON r.account_id=a.account_id AND r.scope=a.scope
-				WHERE r.account_id=? AND r.active=1 AND r.album_id!='')`,
-			`(SELECT coalesce(sum(a.state IN ('creating','unconfirmed')),0)
-				FROM rules r LEFT JOIN albums a ON r.account_id=a.account_id AND r.scope=a.scope
-				WHERE r.account_id=? AND r.active=1 AND r.album_id!='')`,
-			`(SELECT coalesce(sum(a.error_code!=''),0)
-				FROM rules r LEFT JOIN albums a ON r.account_id=a.account_id AND r.scope=a.scope
-				WHERE r.account_id=? AND r.active=1 AND r.album_id!='')`,
-			`(SELECT coalesce(sum(m.state NOT IN ('present','absent')),0)
-				FROM memberships m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
-				WHERE m.account_id=? AND r.active=1)`,
-			`(SELECT coalesce(sum(m.state IN ('unconfirmed_add','unconfirmed_remove')),0)
-				FROM memberships m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
-				WHERE m.account_id=? AND r.active=1)`,
-			`(SELECT coalesce(sum(m.error_code!=''),0)
-				FROM memberships m JOIN rules r ON r.account_id=m.account_id AND r.scope=m.scope
-				WHERE m.account_id=? AND r.active=1)`,
-			`(SELECT count(*) FROM rules WHERE account_id=? AND active=1 AND album_id!='')`,
-			`(SELECT count(*) FROM rules WHERE account_id=? AND album_id!='' AND discovered=0)`)
-		args = append(args, e.opts.AccountID, e.opts.AccountID, e.opts.AccountID,
-			e.opts.AccountID, e.opts.AccountID, e.opts.AccountID, e.opts.AccountID, e.opts.AccountID)
+			"rule_counts.albums_pending", "rule_counts.albums_unconfirmed", "rule_counts.albums_failed",
+			"member_counts.assoc_pending", "member_counts.assoc_unconfirmed", "member_counts.assoc_failed",
+			"rule_counts.albums_active", "rule_counts.albums_inaccessible")
+		tables = append(tables, "member_counts")
 	}
-	columns = append(columns, `(SELECT count(*) FROM rules WHERE account_id=? AND active=1 AND error_code='')`)
-	args = append(args, e.opts.AccountID)
-	query := "SELECT\n\t\t" + strings.Join(columns, ",\n\t\t")
+	columns = append(columns, "rule_counts.eligible_rules")
+	query := `WITH ` + strings.Join(ctes, ",") + `
+		SELECT ` + strings.Join(columns, ",") + `
+		FROM ` + strings.Join(tables, " CROSS JOIN ")
 	values := make([]int, len(columns))
 	dest := make([]any, len(columns))
 	for i := range values {
 		dest[i] = &values[i]
 	}
-	if err := statusQueryRow(ctx, db, query, args, dest...); err != nil {
+	if err := statusQueryRow(ctx, store, query, args, dest...); err != nil {
 		return nil, err
 	}
 	return values, nil
@@ -219,8 +203,8 @@ func statusQueryCounts(ctx context.Context, db *sql.DB, e *Engine) ([]int, error
 
 // statusErrorCodes reads the finite recorded error codes across every durable
 // work table in one scan, matching the union of per-table rows exactly.
-func statusQueryErrorCodes(ctx context.Context, db *sql.DB, e *Engine) ([]statusAssetRow, error) {
-	rows, err := statusQueryRows(ctx, db, `SELECT error_code,'','',count(*) FROM (
+func statusQueryErrorCodes(ctx context.Context, store *Store, e *Engine) ([]statusAssetRow, error) {
+	rows, err := statusQueryRows(ctx, store, `SELECT error_code,'','',count(*) FROM (
 		SELECT error_code FROM rules WHERE account_id=? AND active=1
 		UNION ALL SELECT error_code FROM hints WHERE account_id=?
 		UNION ALL SELECT error_code FROM incremental WHERE account_id=? AND ?
@@ -255,7 +239,7 @@ func statusQueryErrorCodes(ctx context.Context, db *sql.DB, e *Engine) ([]status
 // asset half scans only rows whose state can contribute to either sum, which
 // is exact parity: every other state adds zero to both. Upload eligibility
 // probes run only for those rows instead of for the whole ledger.
-func statusQueryDue(ctx context.Context, db *sql.DB, e *Engine, videoHold bool, nowMillis int64, eligible bool) (uploadDue, reconcileDue, otherDue int, err error) {
+func statusQueryDue(ctx context.Context, store *Store, e *Engine, videoHold bool, nowMillis int64, eligible bool) (uploadDue, reconcileDue, otherDue int, err error) {
 	if !eligible {
 		// With no active error-free rule the scope predicate is false for
 		// every asset, so both upload sums are exactly zero and only the
@@ -274,7 +258,7 @@ func statusQueryDue(ctx context.Context, db *sql.DB, e *Engine, videoHold bool, 
 			e.opts.AccountID, nowMillis,
 			e.opts.AccountID, e.mirrorsAlbums(), nowMillis,
 			e.opts.AccountID, e.favoritesOn(), nowMillis}
-		err = statusQueryRow(ctx, db, query, args, &uploadDue, &reconcileDue, &otherDue)
+		err = statusQueryRow(ctx, store, query, args, &uploadDue, &reconcileDue, &otherDue)
 		return uploadDue, reconcileDue, otherDue, err
 	}
 	query := `SELECT
@@ -298,16 +282,16 @@ func statusQueryDue(ctx context.Context, db *sql.DB, e *Engine, videoHold bool, 
 		e.opts.AccountID, e.mirrorsAlbums(), nowMillis,
 		e.opts.AccountID, e.favoritesOn(), nowMillis,
 		e.opts.AccountID, nowMillis}
-	err = statusQueryRow(ctx, db, query, args, &uploadDue, &reconcileDue, &otherDue)
+	err = statusQueryRow(ctx, store, query, args, &uploadDue, &reconcileDue, &otherDue)
 	return uploadDue, reconcileDue, otherDue, err
 }
 
 // statusQueryNextAttempt reads the earliest durable retry timestamp across
 // every work table in one union scan.
-func statusQueryNextAttempt(ctx context.Context, db *sql.DB, e *Engine, videoHold bool, nowMillis int64, eligible bool) (*int64, error) {
+func statusQueryNextAttempt(ctx context.Context, store *Store, e *Engine, videoHold bool, nowMillis int64, eligible bool) (*int64, error) {
 	var next *int64
 	if !eligible {
-		err := statusQueryRow(ctx, db, `SELECT min(next_at) FROM (
+		err := statusQueryRow(ctx, store, `SELECT min(next_at) FROM (
 		SELECT next_at FROM hints WHERE account_id=? AND `+e.attemptLimit("")+`
 		UNION ALL SELECT next_at FROM assets WHERE account_id=? AND state='delete_pending'
 		UNION ALL SELECT next_at FROM rules WHERE account_id=? AND active=1 AND complete=0 AND `+e.attemptLimit("")+`
@@ -323,7 +307,7 @@ func statusQueryNextAttempt(ctx context.Context, db *sql.DB, e *Engine, videoHol
 		}
 		return next, nil
 	}
-	err := statusQueryRow(ctx, db, `SELECT min(next_at) FROM (
+	err := statusQueryRow(ctx, store, `SELECT min(next_at) FROM (
 		SELECT next_at FROM assets a WHERE account_id=? AND state IN ('failed','unconfirmed')
 			AND `+e.attemptLimit("")+` AND error_code!='source_changed'
 			AND (state='unconfirmed' OR `+videoHoldSQL+`) AND `+e.eligibleSQL()+`
