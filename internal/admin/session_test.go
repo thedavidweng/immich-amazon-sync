@@ -2,6 +2,7 @@ package admin
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -76,6 +77,43 @@ func TestSessionStoreCapacityDisplacesAnonymous(t *testing.T) {
 	}
 	if _, ok := store.get("fresh"); !ok {
 		t.Fatal("fresh session missing")
+	}
+}
+
+func fillWindow(table map[string]attempt, tracked string, now time.Time) {
+	for i := range 1023 {
+		table[fmt.Sprintf("192.0.%d.%d", i/256, i%256)] = attempt{Count: 1, Until: now.Add(time.Minute)}
+	}
+	table[tracked] = attempt{Count: 1, Until: now.Add(time.Minute)}
+}
+
+func TestSessionStoreIssuanceCapacityOnlyRejectsNewHosts(t *testing.T) {
+	store := newSessionStore()
+	tracked := "198.51.100.1"
+	now := time.Now()
+	store.mu.Lock()
+	fillWindow(store.issuance, tracked, now)
+	newHostErr := store.admitIssuance("203.0.113.1", now)
+	trackedErr := store.admitIssuance(tracked, now)
+	store.mu.Unlock()
+	if newHostErr == nil || newHostErr.Error() != "login_rate_limited" {
+		t.Fatalf("new host at capacity: %v", newHostErr)
+	}
+	if trackedErr != nil {
+		t.Fatalf("tracked host at capacity: %v", trackedErr)
+	}
+}
+
+func TestSessionStoreAttemptCapacityIncludesTrackedHosts(t *testing.T) {
+	store := newSessionStore()
+	tracked := "198.51.100.1"
+	now := time.Now()
+	fillWindow(store.attempts, tracked, now)
+	if store.admitAttempt("203.0.113.1", now) {
+		t.Fatal("new host admitted at capacity")
+	}
+	if store.admitAttempt(tracked, now) {
+		t.Fatal("tracked host admitted at capacity")
 	}
 }
 
