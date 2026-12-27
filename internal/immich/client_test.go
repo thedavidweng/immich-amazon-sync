@@ -182,7 +182,7 @@ func TestMetadataEnvelopeCompatibility(t *testing.T) {
 		"ignored":{"nested":[null,true,false,0.25,"x",{"escaped":"\u0026"}]},
 		"\u0061ssets":{
 			"Count":1,
-			"Items":[` + photoJSON + `],
+			"Items":[null],"Items":[` + photoJSON + `],
 			"NextPage":2,"NextPage":null,
 			"unknown":[{"nested":true},"x",-1.25e2]
 		}

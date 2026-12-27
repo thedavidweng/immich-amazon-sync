@@ -273,6 +273,9 @@ func (c *Client) assetsPage(ctx context.Context, scope bridge.Scope, cursor, vis
 	if !a.Count.present || !a.Items.present || a.Count.value != len(a.Items.values) || len(a.Items.values) > 250 || !a.NextPage.present || a.NextPage.invalid {
 		return bridge.Page{}, &bridge.Error{Code: bridge.Protocol}
 	}
+	if a.Items.err != nil {
+		return bridge.Page{}, a.Items.err
+	}
 	result := bridge.Page{Assets: a.Items.values}
 	if !a.NextPage.null {
 		if a.NextPage.value != strconv.Itoa(page+1) || len(a.Items.values) == 0 {

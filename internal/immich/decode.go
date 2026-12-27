@@ -166,6 +166,7 @@ type requiredInt struct {
 type requiredAssetSlice struct {
 	present bool
 	values  []bridge.Asset
+	err     error
 }
 
 type optionalTagSlice struct {
@@ -604,6 +605,7 @@ func parseRequiredAssetSlicePrefix(data []byte, s *requiredAssetSlice, cache *js
 	if len(data) >= 4 && string(data[:4]) == "null" {
 		s.present = false
 		s.values = nil
+		s.err = nil
 		return 4, nil
 	}
 	if len(data) == 0 || data[0] != '[' {
@@ -622,6 +624,7 @@ func parseRequiredAssetSlicePrefix(data []byte, s *requiredAssetSlice, cache *js
 	}
 	var seen map[string]bool
 	firstID := ""
+	var conversionErr error
 	for {
 		itemStart, done, err := array.next()
 		if err != nil {
@@ -630,39 +633,52 @@ func parseRequiredAssetSlicePrefix(data []byte, s *requiredAssetSlice, cache *js
 		if done {
 			break
 		}
-		var item assetResponse
 		var n int
-		if len(data)-itemStart >= 4 && string(data[itemStart:itemStart+4]) == "null" {
-			n = 4
-		} else {
-			n, err = item.unmarshalJSONPrefix(data[itemStart:], cache)
+		if conversionErr != nil {
+			n, err = skipJSONValue(data[itemStart:])
 			if err != nil {
 				return 0, errInvalidJSONType
 			}
-		}
-		asset, assetErr := item.asset()
-		if assetErr != nil {
-			return 0, assetErr
-		}
-		if len(values) == 0 {
-			firstID = asset.ID
 		} else {
-			if seen == nil {
-				seen = make(map[string]bool, countHint)
-				seen[firstID] = true
+			var item assetResponse
+			if len(data)-itemStart >= 4 && string(data[itemStart:itemStart+4]) == "null" {
+				n = 4
+			} else {
+				n, err = item.unmarshalJSONPrefix(data[itemStart:], cache)
+				if err != nil {
+					return 0, errInvalidJSONType
+				}
 			}
-			if seen[asset.ID] {
-				return 0, &bridge.Error{Code: bridge.Protocol}
+			asset, assetErr := item.asset()
+			switch {
+			case assetErr != nil:
+				conversionErr = assetErr
+			case len(values) == 0:
+				firstID = asset.ID
+				values = append(values, asset)
+			default:
+				if seen == nil {
+					seen = make(map[string]bool, countHint)
+					seen[firstID] = true
+				}
+				if seen[asset.ID] {
+					conversionErr = &bridge.Error{Code: bridge.Protocol}
+				} else {
+					seen[asset.ID] = true
+					values = append(values, asset)
+				}
 			}
-			seen[asset.ID] = true
 		}
-		values = append(values, asset)
 		if err := array.endValue(itemStart, n); err != nil {
 			return 0, errInvalidJSONType
 		}
 	}
 	s.present = true
 	s.values = values
+	s.err = conversionErr
+	if conversionErr != nil {
+		s.values = nil
+	}
 	return array.i, nil
 }
 
