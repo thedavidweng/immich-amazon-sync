@@ -12,6 +12,11 @@ concurrency:
 
 jobs:
   check:
+    permissions:
+      contents: read
+      actions: read # Required by the report job, which only runs on a schedule.
+      issues: write # Required by the report job, which only runs on a schedule.
+      pull-requests: read # Required by change detection.
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] Required by audit-repos.sh convention.
 
   publish:
