@@ -4,16 +4,41 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+  schedule:
+    - cron: "55 11 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }} # A push must not cancel a scheduled run.
+  cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # Find the last scheduled run that passed.
+      pull-requests: read # Find the pull request of a pushed commit.
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+      full: ${{ steps.changes.outputs.full }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: changes
+        uses: thedavidweng/.github/changes@205dc855d06e1dde491eb50989986c2417e95ca9 # v1.3.0
+        with:
+          full-paths: '(^|/)go\.(mod|sum)$|_(windows|darwin)(_test)?\.go$|^(mise\.toml|Makefile|\.goreleaser\.ya?ml)$|^(packaging|build|scripts)/|(^|/)Dockerfile'
+
   check:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -28,6 +53,7 @@ jobs:
         with:
           install_args: go golangci-lint
           cache: "true"
+      - uses: thedavidweng/.github/go-cache@205dc855d06e1dde491eb50989986c2417e95ca9 # v1.3.0
       - name: Workflow safety and syntax
         id: workflows
         uses: jdx/arbitre@e96132ce6c8d7f0053b56b652f86d8b5ae3e8ef5 # v3.1.0
@@ -42,6 +68,8 @@ jobs:
         run: git diff --exit-code
 
   container:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.full != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -63,3 +91,16 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
         run: sh scripts/smoke.sh "$PLATFORM"
+
+  report:
+    needs: [changes, check, container]
+    if: ${{ always() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: read # Find the last scheduled run that passed.
+      issues: write # Open and close the failure issue.
+    steps:
+      - uses: thedavidweng/.github/full-run-report@205dc855d06e1dde491eb50989986c2417e95ca9 # v1.3.0
+        with:
+          needs: ${{ toJSON(needs) }}
